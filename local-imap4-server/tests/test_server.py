@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import Client, ServerProc, SERVER_PY          # noqa: E402
 from repo_factory import (build_imap_importer_repo, build_repo, multipart_message,   # noqa: E402
                           simple_message)
+import mime_corpus                                                    # noqa: E402
 
 PASSWORD = "correct horse battery"
 
@@ -1060,6 +1061,29 @@ class CheckConfigTests(Base):
         self.assertEqual(r.returncode, 2)
         self.assertIn("config file not found", r.stdout)
 
+    def test_password_stdin_sets_a_password_without_prompting(self):
+        srv = self.conf()
+        r = srv.run("--set-password", "me", "--password-stdin", input="a brand new password\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("saved hashed password for me", r.stdout)
+        srv.start()
+        self.addCleanup(srv.stop)
+        c = Client(srv.port)
+        self.addCleanup(c.close)
+        self.assertTrue(c.cmd('LOGIN me "a brand new password"').ok())
+        c2 = Client(srv.port)
+        self.addCleanup(c2.close)
+        self.assertEqual(c2.cmd(f'LOGIN me "{PASSWORD}"').status, "NO")           # the old one is gone
+
+    def test_password_stdin_refuses_an_empty_line_and_misuse(self):
+        srv = self.conf()
+        r = srv.run("--set-password", "me", "--password-stdin", input="\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("password must not be empty", r.stderr + r.stdout)
+        r = srv.run("--password-stdin")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("only applies with --set-password", r.stderr)
+
     def test_flags_without_check_config_are_rejected(self):
         r = self.conf().run("--strict")
         self.assertNotEqual(r.returncode, 0)
@@ -1135,6 +1159,656 @@ class CheckConfigTests(Base):
         self.assertIn("startup check: account me: hide_folders pattern 'No*Such' matches no folder",
                       srv.log())
         self.assertTrue(Client(srv.port).greeting.startswith(b"* OK"))
+
+
+class MimeScannerTests(unittest.TestCase):
+    """The offset-based MIME scanner (scan_mime) and the part numbering built on it."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("imapd_for_mime", SERVER_PY)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+        cls.corpus = mime_corpus.corpus()
+
+    # ---- helpers ------------------------------------------------------------------------
+    def paths(self, root):
+        out = []
+
+        def rec(parts, prefix):
+            for i, p in enumerate(parts, 1):
+                out.append((prefix + [i], p))
+                if p.children is not None or p.embedded is not None:
+                    rec(self.mod.sub_parts(p), prefix + [i])
+        rec(self.mod.message_parts(root), [])
+        return out
+
+    def check_tree(self, raw, e, lo, hi, where="root"):
+        self.assertTrue(lo <= e.start <= e.hdr_end <= e.end <= hi, (where, lo, e.start, e.hdr_end, e.end, hi))
+        self.assertIs(e.raw, raw)
+        if e.children is not None:
+            prev = e.hdr_end
+            for k, c in enumerate(e.children):
+                self.assertGreaterEqual(c.start, prev, f"{where}/{k} overlaps the previous part")
+                self.check_tree(raw, c, e.hdr_end, e.end, f"{where}/{k}")
+                prev = c.end
+        if e.embedded is not None:
+            self.assertEqual((e.embedded.start, e.embedded.end), (e.hdr_end, e.end))
+            self.check_tree(raw, e.embedded, e.hdr_end, e.end, where + "/msg")
+
+    def check_expected(self, raw, e, exp, where="root"):
+        self.assertEqual(raw[e.start:e.hdr_end], exp["header"], where + " header")
+        self.assertEqual(raw[e.hdr_end:e.end], exp["body"], where + " body")
+        if exp["children"] is None:
+            self.assertIsNone(e.children, where)
+        else:
+            self.assertEqual(len(e.children or []), len(exp["children"]), where + " part count")
+            for k, (c, ce) in enumerate(zip(e.children, exp["children"])):
+                self.check_expected(raw, c, ce, f"{where}/{k}")
+        if exp["embedded"] is None:
+            self.assertIsNone(e.embedded, where)
+        else:
+            self.check_expected(raw, e.embedded, exp["embedded"], where + "/msg")
+
+    def flatten(self, e):
+        out = [(e.msg.get_content_maintype(), e.msg.get_content_subtype())]
+        for c in e.children or []:
+            out += self.flatten(c)
+        if e.embedded is not None:
+            out += self.flatten(e.embedded)
+        return out
+
+    # ---- tests --------------------------------------------------------------------------
+    def test_offsets_are_consistent_on_every_corpus_message(self):
+        for name, raw in self.corpus:
+            with self.subTest(name):
+                self.check_tree(raw, self.mod.scan_mime(raw), 0, len(raw))
+
+    def test_scanner_reports_exactly_what_was_built(self):
+        for seed in range(300):
+            raw, exp = mime_corpus.generate(random.Random(seed))
+            with self.subTest(seed=seed):
+                root = self.mod.scan_mime(raw)
+                self.check_tree(raw, root, 0, len(raw))
+                self.check_expected(raw, root, exp)
+
+    def test_scanner_agrees_with_the_email_parser_on_the_shape(self):
+        import email
+        for seed in range(300):
+            raw, _ = mime_corpus.generate(random.Random(seed))
+            theirs = [(p.get_content_maintype(), p.get_content_subtype())
+                      for p in email.message_from_bytes(raw).walk()]
+            self.assertEqual(self.flatten(self.mod.scan_mime(raw)), theirs, f"seed {seed}")
+
+    def test_part_sizes_equal_the_bytes_that_fetch_returns(self):
+        mod = self.mod
+        for name, raw in self.corpus + [(f"gen{n}",) + (mime_corpus.generate(random.Random(n))[0],) for n in range(60)]:
+            L = mod.Loaded(raw)
+            for path, part in self.paths(L.tree):
+                spec = ".".join(map(str, path))
+                got = mod.section_data(L, spec)
+                self.assertEqual(len(got), part.size, (name, spec))
+                self.assertEqual(got.count(b"\n"), part.lines, (name, spec))
+                self.assertEqual(got, raw[part.hdr_end:part.end], (name, spec))
+                self.assertEqual(mod.section_data(L, spec + ".MIME"), raw[part.start:part.hdr_end], (name, spec))
+
+    def test_damaged_messages_never_crash_the_scanner_or_the_fetch_code(self):
+        mod = self.mod
+        rnd = random.Random(2026)
+        seeds = [raw for _, raw in self.corpus] + [mime_corpus.generate(random.Random(n))[0] for n in range(40)]
+        for i in range(2500):
+            raw = rnd.choice(seeds)
+            for _ in range(rnd.randint(1, 4)):
+                op = rnd.randrange(7)
+                a = rnd.randrange(len(raw) + 1)
+                b = min(len(raw), a + rnd.randint(0, 80))
+                if op == 0:
+                    raw = raw[:a]
+                elif op == 1:
+                    raw = raw[:a] + raw[b:]
+                elif op == 2:
+                    raw = raw[:a] + bytes(rnd.randrange(256) for _ in range(rnd.randint(1, 6))) + raw[a:]
+                elif op == 3:
+                    raw = raw[:b] + raw[a:b] + raw[b:]
+                elif op == 4:
+                    raw = raw.replace(b"\r\n", b"\n")
+                elif op == 5:
+                    raw = raw[:a] + rnd.choice([b"\r\n--BND--\r\n", b"\n--B\n", b"\r--BND\r", b"\r\n\r\n"]) + raw[a:]
+                else:
+                    raw = raw.replace(b"boundary=", b"boundary=x", 1)
+            try:
+                L = mod.Loaded(raw)
+                self.check_tree(raw, L.tree, 0, len(raw))
+                mod.envelope(L.tree.msg)
+                mod.bodystructure(L.tree, True)
+                mod.bodystructure(L.tree, False)
+                for spec in ("", "HEADER", "TEXT", "1", "1.MIME", "2", "2.HEADER", "2.TEXT", "1.1", "2.1.2",
+                             "HEADER.FIELDS (Subject From)", "1.HEADER.FIELDS.NOT (Subject)"):
+                    mod.section_data(L, spec)
+            except AssertionError:
+                raise
+            except Exception as e:      # noqa: BLE001
+                self.fail(f"mutation {i} raised {e!r} for {raw[:200]!r}")
+
+    def test_numbering_follows_the_rfc_3501_example(self):
+        mod, C = self.mod, b"\r\n"
+        leaf = lambda ct, body: mime_corpus.msg(["Content-Type: " + ct], body)
+        inner_alt = mime_corpus.msg(["From: x@example.com", "Subject: inner alt", 'Content-Type: multipart/alternative; boundary="ALT"'],
+                                    mime_corpus.body_of("alternative", "ALT", [leaf("text/plain", b"ALT-ONE"), leaf("text/richtext", b"ALT-TWO")]))
+        inner42 = mime_corpus.msg(["From: y@example.com", "Subject: message 4.2", 'Content-Type: multipart/mixed; boundary="I42"'],
+                                  mime_corpus.body_of("mixed", "I42", [leaf("text/plain", b"FOUR-TWO-ONE"),
+                                                                       mime_corpus.msg(['Content-Type: multipart/alternative; boundary="ALT2"'],
+                                                                                       mime_corpus.body_of("alternative", "ALT2", [leaf("text/plain", b"ALT-ONE"), leaf("text/richtext", b"ALT-TWO")]))]))
+        inner3 = mime_corpus.msg(["From: z@example.com", "Subject: message 3", 'Content-Type: multipart/mixed; boundary="I3"'],
+                                 mime_corpus.body_of("mixed", "I3", [leaf("text/plain", b"THREE-ONE"), leaf("application/octet-stream", b"THREE-TWO")]))
+        part4 = mime_corpus.msg(['Content-Type: multipart/mixed; boundary="P4"'],
+                                mime_corpus.body_of("mixed", "P4", [leaf("image/gif", b"FOUR-ONE"), mime_corpus.msg(["Content-Type: message/rfc822"], inner42)]))
+        raw = mime_corpus.multipart("mixed", "TOP", [leaf("text/plain", b"ONE"), leaf("application/octet-stream", b"TWO"),
+                                                     mime_corpus.msg(["Content-Type: message/rfc822"], inner3), part4])
+        L = mod.Loaded(raw)
+        sd = lambda spec: mod.section_data(L, spec)
+        head3, body3 = inner3.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n", inner3.split(b"\r\n\r\n", 1)[1]
+        head42, body42 = inner42.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n", inner42.split(b"\r\n\r\n", 1)[1]
+        self.assertEqual(sd("1"), b"ONE")
+        self.assertEqual(sd("2"), b"TWO")
+        self.assertEqual(sd("3"), inner3)                          # the attached message, header and all
+        self.assertEqual(sd("3.HEADER"), head3)                    # RFC: header of the attached message
+        self.assertEqual(sd("3.TEXT"), body3)                      # RFC: text body of the attached message
+        self.assertEqual(sd("3.MIME"), b"Content-Type: message/rfc822\r\n\r\n")
+        self.assertEqual(sd("3.1"), b"THREE-ONE")                  # first part INSIDE the attached message
+        self.assertEqual(sd("3.2"), b"THREE-TWO")
+        self.assertEqual(sd("4.1"), b"FOUR-ONE")
+        self.assertEqual(sd("4.1.MIME"), b"Content-Type: image/gif\r\n\r\n")
+        self.assertEqual(sd("4.2"), inner42)
+        self.assertEqual(sd("4.2.HEADER"), head42)
+        self.assertEqual(sd("4.2.TEXT"), body42)
+        self.assertEqual(sd("4.2.1"), b"FOUR-TWO-ONE")
+        self.assertEqual(sd("4.2.2.1"), b"ALT-ONE")
+        self.assertEqual(sd("4.2.2.2"), b"ALT-TWO")
+        self.assertTrue(sd("4.2.2.MIME").startswith(b"Content-Type: multipart/alternative"))
+        self.assertEqual(sd("3.3"), b"")                          # no such part
+        self.assertEqual(sd("5"), b"")
+        self.assertEqual(sd("3.HEADER.FIELDS (Subject)"), b"Subject: message 3\r\n\r\n")
+        self.assertEqual(sd("4.2.HEADER.FIELDS.NOT (Subject)"),
+                         b"From: y@example.com\r\nContent-Type: multipart/mixed; boundary=\"I42\"\r\n\r\n")
+
+    def test_top_level_message_rfc822_has_the_attached_message_as_part_1(self):
+        mod = self.mod
+        inner = mime_corpus.multipart("alternative", "IN", [mime_corpus.text(b"inner plain\r\n"), mime_corpus.part("text/html", b"<p>x</p>")])
+        raw = mime_corpus.msg(["From: w@example.com", "Content-Type: message/rfc822"], inner)
+        L = mod.Loaded(raw)
+        self.assertEqual(mod.section_data(L, "1"), inner)
+        self.assertEqual(mod.section_data(L, "1.1"), b"inner plain\r\n")
+        self.assertEqual(mod.section_data(L, "1.HEADER"), inner.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n")
+        self.assertEqual(mod.section_data(L, "1.MIME"), L.tree.header)
+
+    def test_eight_bit_parts_are_returned_byte_for_byte(self):
+        mod = self.mod
+        body = b"caf\xe9 d\xe9j\xe0\r\n"
+        raw = mime_corpus.multipart("mixed", "B", [mime_corpus.msg(["Content-Type: text/plain; charset=iso-8859-1",
+                                                                    "Content-Transfer-Encoding: 8bit"], body)])
+        L = mod.Loaded(raw)
+        self.assertEqual(mod.section_data(L, "1"), body)           # used to come back re-encoded as UTF-8
+        self.assertIn(b'"8BIT" %d 1' % len(body), mod.bodystructure(L.tree, False))
+
+    def test_lf_only_messages_are_cut_correctly(self):
+        mod = self.mod
+        raw = mime_corpus.simple(eol=b"\n")
+        L = mod.Loaded(raw)
+        head, body = raw.split(b"\n\n", 1)
+        self.assertEqual(mod.section_data(L, "HEADER"), head + b"\n\n")      # used to be the whole message
+        self.assertEqual(mod.section_data(L, "TEXT"), body)
+        self.assertIn(b'"7BIT" %d 1' % len(body), mod.bodystructure(L.tree, False))
+        self.assertEqual(mod.filter_headers(head + b"\n\n", {"SUBJECT"}, False), b"Subject: simple\r\n\r\n")
+
+    def test_boundary_lookalikes_do_not_split_parts(self):
+        mod = self.mod
+        raw = dict(self.corpus)["boundary-prefix-trap"]
+        L = mod.Loaded(raw)
+        self.assertEqual(len(L.tree.children), 2)
+        self.assertIn(b"--BB is not a delimiter", mod.section_data(L, "1"))
+
+    def test_digest_items_without_a_content_type_are_attached_messages(self):
+        mod = self.mod
+        raw = dict(self.corpus)["digest-default-rfc822"]
+        L = mod.Loaded(raw)
+        first = L.tree.children[0]
+        self.assertIsNotNone(first.embedded)
+        self.assertEqual(mod.section_data(L, "1.HEADER"), first.embedded.header)
+        self.assertIn(b"From: a@example.com", mod.section_data(L, "1.HEADER"))
+        self.assertEqual(mod.section_data(L, "1.TEXT"), b"inner text")
+        self.assertIn(b'("MESSAGE" "RFC822"', mod.bodystructure(L.tree, False))
+        explicit = mod.Loaded(dict(self.corpus)["digest-explicit-text"])
+        self.assertIsNone(explicit.tree.children[0].embedded)          # an explicit type wins
+
+    def test_degenerate_multiparts_stay_one_part(self):
+        mod = self.mod
+        for name in ("multipart-without-boundary-parameter", "multipart-boundary-never-appears", "only-closing-delimiter"):
+            L = mod.Loaded(dict(self.corpus)[name])
+            self.assertIsNone(L.tree.children, name)
+            self.assertTrue(mod.bodystructure(L.tree, True).startswith(b'("MULTIPART"'), name)
+
+    def test_very_deep_nesting_is_cut_off_instead_of_recursing(self):
+        mod = self.mod
+        L = mod.Loaded(dict(self.corpus)["nested-deeper-than-the-limit"])
+        depth, e = 0, L.tree
+        while e.children:
+            e, depth = e.children[0], depth + 1
+        self.assertEqual(depth, mod.MAX_MIME_DEPTH)
+        self.assertGreater(len(mod.bodystructure(L.tree, True)), 100)
+
+
+class MimeServerTests(Base):
+    """MIME sections and BODYSTRUCTURE over the wire, including a message with a deep corpus."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = cls.make_tmp()
+        cls.corpus = mime_corpus.corpus()
+        cls.repo = os.path.join(tmp, "mime")
+        build_repo(cls.repo, [dict(raw=raw, folders=["INBOX"]) for _, raw in cls.corpus])
+        cls.srv = cls.start({"me": (cls.repo, PASSWORD, {})})
+        cls.uid = {name: i + 1 for i, (name, _) in enumerate(cls.corpus)}
+
+    def test_every_corpus_message_answers_every_section_without_errors(self):
+        c = self.client()
+        c.cmd("EXAMINE INBOX")
+        for name, uid in self.uid.items():
+            for sec in ("", "HEADER", "TEXT", "1", "1.MIME", "2.HEADER", "2.TEXT", "1.1", "2.1.1.MIME"):
+                r = c.cmd(f"UID FETCH {uid} (BODY.PEEK[{sec}])")
+                self.assertEqual(r.status, "OK", (name, sec, r.line))
+            for item in ("BODYSTRUCTURE", "BODY", "ENVELOPE"):
+                self.assertEqual(c.cmd(f"UID FETCH {uid} ({item})").status, "OK", (name, item))
+        self.assertNotIn("Traceback", self.srv.log())
+
+    def test_attached_message_sections_over_imap(self):
+        c = self.client()
+        c.cmd("EXAMINE INBOX")
+        uid = self.uid["rfc822-attachment-multipart-inside"]
+        raw = dict(self.corpus)["rfc822-attachment-multipart-inside"]
+        inner = raw[raw.index(b"\r\n\r\n--BND\r\nContent-Type: message/rfc822") + 4:]
+        inner = inner.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--BND--", 1)[0]
+        head, body = inner.split(b"\r\n\r\n", 1)
+        self.assertEqual(c.cmd(f"UID FETCH {uid} (BODY.PEEK[2.HEADER])").literal("BODY[2.HEADER]"), head + b"\r\n\r\n")
+        self.assertEqual(c.cmd(f"UID FETCH {uid} (BODY.PEEK[2.TEXT])").literal("BODY[2.TEXT]"), body)
+        self.assertEqual(c.cmd(f"UID FETCH {uid} (BODY.PEEK[2.1])").literal("BODY[2.1]"), b"inner plain\r\n")
+        self.assertEqual(c.cmd(f"UID FETCH {uid} (BODY.PEEK[2.2])").literal("BODY[2.2]"), b"<p>inner</p>")
+        self.assertEqual(c.cmd(f"UID FETCH {uid} (BODY.PEEK[2.HEADER.FIELDS (Subject)])").literal(
+            "BODY[2.HEADER.FIELDS (Subject)]"), b"Subject: mp alternative\r\n\r\n")
+
+    def test_bodystructure_size_matches_the_body_returned(self):
+        c = self.client()
+        c.cmd("EXAMINE INBOX")
+        for name in ("plain-lf-only", "8bit-parts", "mixed-lf-only", "digest-default-rfc822", "rfc822-empty-body"):
+            uid = self.uid[name]
+            bs = c.cmd(f"UID FETCH {uid} (BODYSTRUCTURE)").blob
+            body1 = c.cmd(f"UID FETCH {uid} (BODY.PEEK[1])").literal("BODY[1]")
+            self.assertIn(b" %d " % len(body1), bs, name)
+
+
+def meta_repo_messages():
+    """A varied set of messages for the cache tests: the MIME corpus, random messages, some with
+    Cc/Bcc/encoded headers, and the basic ones."""
+    extra = [
+        mime_corpus.msg(["From: =?utf-8?q?J=C3=BCrgen_M=C3=BCller?= <jm@example.org>", "To: a@example.com, B <b@example.com>",
+                         "Cc: carol@example.com", "Bcc: hidden@example.com", "Subject: =?utf-8?q?Caf=C3=A9_au_lait?=",
+                         "Message-ID: <x1@example.com>", "Content-Type: text/plain"], b"body one\r\n"),
+        mime_corpus.msg(["From: alice@example.com", "To: bob@example.com", "Subject: Re: quarterly report",
+                         "In-Reply-To: <x1@example.com>", "References: <x1@example.com>", "X-Custom: Hello World",
+                         "X-Custom: second value", "Content-Type: text/plain"], b"body two\r\n"),
+        mime_corpus.msg(["Subject: no from header at all", "Content-Type: text/plain"], b"x\r\n"),
+        mime_corpus.msg(["From: broken header", "garbage without colon", "To: after-garbage@example.com"], b"y\r\n"),
+        mime_corpus.msg(["From: lf@example.com", "Subject: lf only"], b"z\n", eol=b"\n"),
+        mime_corpus.msg(["From: long@example.com", "Subject: a very long subject that is folded\r\n across two lines",
+                         "To: t@example.com"], b"folded\r\n"),
+    ]
+    raws = [raw for _, raw in mime_corpus.corpus()] + [mime_corpus.generate(random.Random(n))[0] for n in range(30)] + extra
+    raws += [m["raw"] for m in basic_messages()]
+    return raws
+
+
+META_COMMANDS = [
+    "FETCH 1:* (ENVELOPE)", "FETCH 1:* (BODYSTRUCTURE)", "FETCH 1:* (BODY)", "FETCH 1:* (RFC822.HEADER)",
+    "FETCH 1:* (BODY.PEEK[HEADER])", "FETCH 1:* (BODY.PEEK[MIME])",
+    "FETCH 1:* (BODY.PEEK[HEADER.FIELDS (From To Subject)])", "FETCH 1:* (BODY.PEEK[HEADER.FIELDS.NOT (Message-ID Date)])",
+    "FETCH 1:* (BODY.PEEK[HEADER.FIELDS (x-custom)])",
+    "FETCH 1:* (ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (Subject)] BODY.PEEK[1] FLAGS)",
+    "FETCH 1:* (BODY.PEEK[TEXT])", "FETCH 1:* (RFC822.TEXT)", "FETCH 1:* (BODY.PEEK[HEADER]<0.40>)",
+    "FETCH 3:20 (BODY.PEEK[2.HEADER] BODY.PEEK[1.1])", "UID FETCH 5:60 (UID ENVELOPE)",
+]
+META_SEARCHES = ["ALL", "FROM alice", "FROM example.com", "FROM jurgen", "FROM \"J\u00fcrgen\"", "FROM \"\"", "FROM zzz-none",
+                 "TO bob", "TO \"b@example.com\"", "CC carol", "BCC hidden", "SUBJECT report", "SUBJECT \"caf\u00e9\"",
+                 "SUBJECT \"two lines\"", "SUBJECT mp", "HEADER Message-ID <x1@", "HEADER X-Custom \"hello\"",
+                 "HEADER X-Custom \"\"", "HEADER X-No-Such \"\"", "HEADER Content-Type multipart", "HEADER X-Id 1",
+                 "HEADER To after-garbage", "NOT FROM alice", "OR FROM alice TO bob", "(FROM example.com SUBJECT generated)",
+                 "FROM alice BODY zebra", "UNSEEN SUBJECT report", "UID SEARCH FROM alice"]
+
+
+def run_battery(c):
+    out = {}
+    c.cmd("EXAMINE INBOX")
+    for cmd in META_COMMANDS:
+        r = c.cmd(cmd)
+        out[cmd] = (r.status, r.blob)
+    for crit in META_SEARCHES:
+        cmd = crit if crit.startswith("UID") else "SEARCH " + crit
+        r = c.cmd(cmd)
+        out[cmd] = (r.status, r.blob)
+    return out
+
+
+class MetaCacheTests(Base):
+    """The metadata cache: replies must be identical with it off, cold and warm."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = cls.make_tmp()
+        raws = meta_repo_messages()
+        cls.n = len(raws)
+        cls.gmail = os.path.join(tmp, "gmail")
+        build_repo(cls.gmail, [dict(raw=r, folders=["INBOX"], read=bool(i % 3)) for i, r in enumerate(raws)])
+        cls.imap = os.path.join(tmp, "imap")
+        build_imap_importer_repo(cls.imap, [dict(raw=r, folders=["Inbox"], read=bool(i % 3)) for i, r in enumerate(raws)])
+        cls.off = cls.start({"me": (cls.gmail, PASSWORD, {}), "yahoo": (cls.imap, PASSWORD, {})})
+        cls.state = os.path.join(tmp, "state")
+        cls.on = cls.start({"me": (cls.gmail, PASSWORD, {}), "yahoo": (cls.imap, PASSWORD, {})},
+                           {"metadata_cache": "true", "state_dir": cls.state}, logging_opts={"stats_interval": 0})
+
+    def battery(self, srv, login="me"):
+        c = self.client(srv, login=login)
+        if login == "yahoo":
+            self.assertTrue(c.cmd("EXAMINE Inbox").ok())
+        try:
+            return run_battery(c) if login == "me" else self._battery_imap(c)
+        finally:
+            c.close()
+
+    def _battery_imap(self, c):
+        out = {}
+        for cmd in META_COMMANDS:
+            r = c.cmd(cmd)
+            out[cmd] = (r.status, r.blob)
+        for crit in META_SEARCHES[:12]:
+            r = c.cmd("SEARCH " + crit)
+            out[crit] = (r.status, r.blob)
+        return out
+
+    def counters(self, srv):
+        before = len(stats_lines(srv))
+        srv.proc.send_signal(signal.SIGUSR1)
+        self.assertTrue(wait_for(lambda: len(stats_lines(srv)) > before))
+        line = stats_lines(srv)[-1]
+        return parse_stats(line[line.index("stats:"):])
+
+    def assertSameReplies(self, a, b, label):
+        self.assertEqual(a.keys(), b.keys())
+        for k in a:
+            self.assertEqual(a[k], b[k], f"{label}: {k}")
+
+    def test_cold_and_warm_replies_equal_the_uncached_replies(self):
+        expected = self.battery(self.off)
+        cold = self.battery(self.on)
+        self.assertSameReplies(expected, cold, "cold")
+        mid = self.counters(self.on)
+        warm = self.battery(self.on)
+        self.assertSameReplies(expected, warm, "warm")
+        end = self.counters(self.on)
+        self.assertGreater(int(end["meta_hits"]), int(mid["meta_hits"]))
+        self.assertEqual(end["meta_misses"], mid["meta_misses"], "a warm run must not miss")
+        self.assertEqual(end["meta_errors"], "0")
+        self.assertTrue(os.path.exists(os.path.join(self.state, "me.meta.sqlite")))
+        self.assertNotIn("Traceback", self.on.log())
+
+    def test_generic_imap_repository_gives_the_same_replies(self):
+        expected = self.battery(self.off, "yahoo")
+        cold = self.battery(self.on, "yahoo")
+        warm = self.battery(self.on, "yahoo")
+        self.assertSameReplies(expected, cold, "cold")
+        self.assertSameReplies(expected, warm, "warm")
+
+    def test_the_stats_line_only_has_cache_figures_when_the_cache_is_on(self):
+        self.assertIn("meta_hits", self.counters(self.on))
+        self.assertNotIn("meta_hits", self.counters(self.off))
+
+    def test_cached_entries_survive_a_restart(self):
+        state = os.path.join(self.tmp, "state-restart")
+        opts = {"metadata_cache": "true", "state_dir": state}
+        accounts = {"me": (self.gmail, PASSWORD, {})}
+        first = self.start(accounts, opts, logging_opts={"stats_interval": 0})
+        c = self.client(first)
+        c.cmd("EXAMINE INBOX")
+        for cmd in META_COMMANDS[:3]:
+            c.cmd(cmd)
+        c.close()
+        first.stop()
+        second = self.start(accounts, opts, logging_opts={"stats_interval": 0})
+        c = self.client(second)
+        c.cmd("EXAMINE INBOX")
+        for cmd in META_COMMANDS[:3]:
+            c.cmd(cmd)
+        st = self.counters(second)
+        self.assertEqual(st["meta_misses"], "0")
+        self.assertEqual(int(st["meta_hits"]), 3 * self.n)
+
+    def test_metadata_is_served_from_the_cache_without_the_message_files(self):
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        repo = os.path.join(tmp, "repo")
+        build_repo(repo, [dict(raw=r, folders=["INBOX"]) for r in meta_repo_messages()[:12]])
+        srv = self.start({"me": (repo, PASSWORD, {})}, {"metadata_cache": "true", "state_dir": os.path.join(tmp, "st")})
+        cmds = ["FETCH 1:* (ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (Subject)])", "SEARCH SUBJECT mp", "SEARCH FROM alice"]
+        c = self.client(srv)
+        c.cmd("EXAMINE INBOX")
+        warm = [c.cmd(x) for x in cmds]
+        os.rename(os.path.join(repo, "messages"), os.path.join(tmp, "messages-gone"))
+        os.makedirs(os.path.join(repo, "messages"))
+        c2 = self.client(srv)
+        c2.cmd("EXAMINE INBOX")
+        again = [c2.cmd(x) for x in cmds]
+        for a, b in zip(warm, again):
+            self.assertEqual((a.status, a.blob), (b.status, b.blob))
+        self.assertEqual(c2.cmd("FETCH 1 (BODY.PEEK[1])").status, "NO")     # the body still needs the file
+
+    def test_an_entry_for_a_replaced_message_is_ignored(self):
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        repo = os.path.join(tmp, "repo")
+        build_repo(repo, [dict(raw=mime_corpus.simple(), folders=["INBOX"])])
+        srv = self.start({"me": (repo, PASSWORD, {})}, {"metadata_cache": "true", "state_dir": os.path.join(tmp, "st")})
+        c = self.client(srv)
+        c.cmd("EXAMINE INBOX")
+        self.assertIn(b"simple", c.cmd("FETCH 1 (ENVELOPE)").blob)          # cached now
+        new = mime_corpus.simple().replace(b"Subject: simple", b"Subject: replaced")
+        shard = os.path.join(repo, "messages", "000001")
+        with open(os.path.join(shard, "00000001.eml"), "wb") as f:
+            f.write(new)
+        db = sqlite3.connect(os.path.join(repo, "repository.db"))
+        db.execute("UPDATE messages SET sha256=?, message_size=?", (hashlib.sha256(new).hexdigest(), len(new)))
+        db.commit()
+        db.close()
+        c2 = self.client(srv)
+        c2.cmd("EXAMINE INBOX")
+        r = c2.cmd("FETCH 1 (ENVELOPE)")
+        self.assertIn(b"replaced", r.blob)
+        self.assertNotIn(b"simple", r.blob)
+        self.assertIn(b"replaced", c2.cmd("SEARCH SUBJECT replaced").blob + c2.cmd("FETCH 1 (BODY.PEEK[HEADER])").blob)
+        self.assertEqual(c2.cmd("SEARCH SUBJECT replaced").blob.strip(), b"* SEARCH 1")
+
+    def test_a_damaged_message_file_is_never_cached(self):
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        repo = os.path.join(tmp, "repo")
+        build_repo(repo, [dict(raw=mime_corpus.simple(), folders=["INBOX"]), dict(raw=mime_corpus.simple(body=b"two"), folders=["INBOX"])])
+        path = os.path.join(repo, "messages", "000001", "00000001.eml")
+        with open(path, "rb") as f:
+            data = bytearray(f.read())
+        data[data.index(b"simple")] ^= 0x20                          # same size, different content
+        with open(path, "wb") as f:
+            f.write(bytes(data))
+        state = os.path.join(tmp, "st")
+        srv = self.start({"me": (repo, PASSWORD, {})}, {"metadata_cache": "true", "state_dir": state})
+        c = self.client(srv)
+        c.cmd("EXAMINE INBOX")
+        self.assertTrue(c.cmd("FETCH 1:2 (ENVELOPE BODYSTRUCTURE)").ok())
+        time.sleep(0.3)
+        db = sqlite3.connect(os.path.join(state, "me.meta.sqlite"))
+        ids = [r[0] for r in db.execute("SELECT message_id FROM msg")]
+        db.close()
+        self.assertEqual(ids, [2])                                   # only the intact message
+
+    def test_a_cache_that_cannot_be_used_never_breaks_requests(self):
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        blocker = os.path.join(tmp, "a-file")
+        open(blocker, "w").close()
+        srv = self.start({"me": (self.gmail, PASSWORD, {})}, {"metadata_cache": "true", "state_dir": os.path.join(blocker, "state")})
+        expected = self.battery(self.off)
+        self.assertSameReplies(expected, self.battery(srv), "broken cache")
+        self.assertIn("metadata cache for account me is switched off for this run", srv.log())
+
+    def test_a_damaged_cache_file_is_recreated(self):
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        state = os.path.join(tmp, "st")
+        os.makedirs(state)
+        with open(os.path.join(state, "me.meta.sqlite"), "wb") as f:
+            f.write(b"this is not an sqlite database" * 100)
+        srv = self.start({"me": (self.gmail, PASSWORD, {})}, {"metadata_cache": "true", "state_dir": state},
+                         logging_opts={"stats_interval": 0})
+        self.assertIn("is damaged", srv.log())
+        c = self.client(srv)
+        c.cmd("EXAMINE INBOX")
+        self.assertTrue(c.cmd("FETCH 1:5 (ENVELOPE)").ok())
+        self.assertEqual(self.counters(srv)["meta_errors"], "0")
+
+    def test_state_dir_must_not_be_inside_a_repository(self):
+        srv = ServerProc({"me": (self.gmail, PASSWORD, {})}, {"metadata_cache": "true", "state_dir": os.path.join(self.gmail, "state")},
+                         tmp=tempfile.mkdtemp(dir=self.tmp))
+        r = srv.run("--check-config")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is inside the repository of account me", r.stdout)
+
+    def test_check_config_reports_the_cache(self):
+        r = ServerProc({"me": (self.gmail, PASSWORD, {})}, {"metadata_cache": "true", "state_dir": os.path.join(self.tmp, "st-chk")},
+                       tmp=tempfile.mkdtemp(dir=self.tmp)).run("--check-config")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"OK    metadata cache is on: state_dir .* GB free")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "st-chk")))      # checking writes nothing
+        r = ServerProc({"me": (self.gmail, PASSWORD, {})}, tmp=tempfile.mkdtemp(dir=self.tmp)).run("--check-config")
+        self.assertNotIn("metadata cache", r.stdout)
+
+    def test_invalid_option_value_is_refused(self):
+        srv = ServerProc({"me": (self.gmail, PASSWORD, {})}, {"metadata_cache": "false"}, tmp=tempfile.mkdtemp(dir=self.tmp))
+        with open(srv.ini, encoding="utf-8") as f:
+            text = f.read().replace("metadata_cache = false", "metadata_cache = maybe")
+        with open(srv.ini, "w", encoding="utf-8") as f:
+            f.write(text)
+        r = srv.run("--check-config")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("metadata_cache must be true or false", r.stdout + r.stderr)
+
+
+class BuildCacheTests(Base):
+    @classmethod
+    def setUpClass(cls):
+        cls.make_tmp()
+
+    def setup(self, n=30, **opts):
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        repo = os.path.join(tmp, "repo")
+        build_repo(repo, [dict(raw=r, folders=["INBOX"]) for r in meta_repo_messages()[:n]])
+        o = {"metadata_cache": "true", "state_dir": os.path.join(tmp, "state")}
+        o.update(opts)
+        return repo, ServerProc({"me": (repo, PASSWORD, {})}, o, tmp=tmp), o["state_dir"]
+
+    def rows(self, state):
+        db = sqlite3.connect(os.path.join(state, "me.meta.sqlite"))
+        try:
+            return db.execute("SELECT COUNT(*) FROM msg").fetchone()[0]
+        finally:
+            db.close()
+
+    def test_builds_everything_then_skips_what_is_already_there(self):
+        repo, srv, state = self.setup(30)
+        r = srv.run("--build-cache")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("done: 30 messages, 30 built, 0 already cached, 0 failed", r.stdout)
+        self.assertEqual(self.rows(state), 30)
+        r = srv.run("--build-cache")
+        self.assertIn("done: 30 messages, 0 built, 30 already cached, 0 failed", r.stdout)
+
+    def test_it_is_resumable_and_picks_up_new_messages(self):
+        repo, srv, state = self.setup(20)
+        srv.run("--build-cache")
+        db = sqlite3.connect(os.path.join(state, "me.meta.sqlite"))
+        db.execute("DELETE FROM msg WHERE message_id > 12")            # as if it had been interrupted
+        db.commit()
+        db.close()
+        r = srv.run("--build-cache")
+        self.assertIn("20 messages, 8 built, 12 already cached", r.stdout)
+
+    def test_unreadable_and_damaged_files_are_reported_and_skipped(self):
+        repo, srv, state = self.setup(10)
+        os.remove(os.path.join(repo, "messages", "000001", "00000003.eml"))
+        path = os.path.join(repo, "messages", "000001", "00000005.eml")
+        with open(path, "ab") as f:
+            f.write(b"x")                                              # size no longer matches
+        r = srv.run("--build-cache")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAILED", r.stdout)
+        self.assertIn("00000003.eml", r.stdout)
+        self.assertIn("does not match its recorded size/SHA-256", r.stdout)
+        self.assertIn("10 messages, 8 built", r.stdout)
+        self.assertEqual(self.rows(state), 8)
+
+    def test_it_also_works_while_the_cache_is_switched_off_and_says_so(self):
+        repo, srv, state = self.setup(5, metadata_cache="false")
+        r = srv.run("--build-cache")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("5 built", r.stdout)
+        self.assertIn("note: metadata_cache is off", r.stdout)
+        self.assertEqual(self.rows(state), 5)
+
+    def test_progress_is_flushed_when_the_output_is_piped(self):
+        repo, srv, state = self.setup(5)
+        p = subprocess.Popen([sys.executable, SERVER_PY, "--config", srv.ini, "--build-cache"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        first = p.stdout.readline()                          # arrives before the run is over
+        self.assertTrue(first.startswith("== me"), first)
+        p.communicate(timeout=30)
+
+    def test_an_unusable_state_dir_is_explained(self):
+        repo, srv, state = self.setup(3)
+        blocker = os.path.join(srv.tmp, "a-file")
+        open(blocker, "w").close()
+        with open(srv.ini, encoding="utf-8") as f:
+            text = f.read().replace(state, os.path.join(blocker, "state"))
+        with open(srv.ini, "w", encoding="utf-8") as f:
+            f.write(text)
+        r = srv.run("--build-cache")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot use this cache file:", r.stdout)
+        self.assertIn("can be created and written by this user", r.stdout)
+
+    def test_one_account_only_and_unknown_account(self):
+        repo, srv, state = self.setup(5)
+        self.assertEqual(srv.run("--build-cache", "--account", "me").returncode, 0)
+        r = srv.run("--build-cache", "--account", "nobody")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no such account", r.stderr)
+
+    def test_a_prebuilt_cache_is_used_by_the_server_at_once(self):
+        repo, srv, state = self.setup(30)
+        srv.run("--build-cache")
+        srv.start()
+        self.addCleanup(srv.stop)
+        c = Client(srv.port)
+        self.addCleanup(c.close)
+        c.login("me", PASSWORD)
+        c.cmd("EXAMINE INBOX")
+        self.assertTrue(c.cmd("FETCH 1:30 (ENVELOPE BODYSTRUCTURE)").ok())
+        before = len(stats_lines(srv))
+        srv.proc.send_signal(signal.SIGUSR1)
+        self.assertTrue(wait_for(lambda: len(stats_lines(srv)) > before))
+        line = stats_lines(srv)[-1]
+        st = parse_stats(line[line.index("stats:"):])
+        self.assertEqual((st["meta_hits"], st["meta_misses"]), ("60", "0"))
 
 
 class ConcurrencyTests(Base):
@@ -1254,6 +1928,63 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn("hunter2", label('a1 UID FETCH 1 (BODY[])'))
         self.assertEqual(label("x"), "x")
         self.assertEqual(label(""), "")
+
+    def test_metacache_unit_behaviour(self):
+        mod = self.mod
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "sub", "x.meta.sqlite")
+        cache = mod.MetaCache(path, "x")
+        self.assertFalse(cache.broken)
+        raw = mime_corpus.simple()
+        m = mod.Msg(7, "unused", len(raw), hashlib.sha256(raw).hexdigest().upper(), None)
+        self.assertIsNone(cache.get(m))
+        meta = mod.compute_meta(raw)
+        cache.put(m, meta)
+        self.assertIsNone(cache.get(m))                     # buffered until flush
+        cache.flush()
+        got = cache.get(m)
+        self.assertEqual(got, meta)                         # sha256 compared case-insensitively
+        self.assertEqual(got.cols[mod._COLUMN_NAMES.index("subject")], "simple")
+        self.assertEqual(mod.zlib.decompress(got.header), raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n")
+        other = mod.Msg(7, "unused", len(raw) + 1, m.sha256, None)       # a different size: stale
+        self.assertIsNone(cache.get(other))
+        self.assertEqual(cache.existing(), {7: (m.sha256.lower(), len(raw))})
+        self.assertEqual((cache.hits, cache.writes), (1, 1))
+        # another version of the cache format or of Python starts empty
+        c = sqlite3.connect(path)
+        c.execute("UPDATE meta SET value='0/py0.0' WHERE key='stamp'")
+        c.commit()
+        c.close()
+        again = mod.MetaCache(path, "x")
+        self.assertEqual(again.existing(), {})
+
+    def test_metacache_is_safe_with_many_threads(self):
+        mod = self.mod
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cache = mod.MetaCache(os.path.join(tmp, "t.meta.sqlite"), "t")
+        msgs = []
+        for i in range(120):
+            raw = mime_corpus.simple(body=b"body %d" % i)
+            msgs.append((mod.Msg(i + 1, "p", len(raw), hashlib.sha256(raw).hexdigest(), None), mod.compute_meta(raw)))
+        errors = []
+
+        def work(k):
+            try:
+                for rep in range(3):
+                    for m, meta in msgs[k::6]:
+                        cache.put(m, meta)
+                        cache.flush()
+                        self.assertEqual(cache.get(m), meta)
+            except Exception as e:          # noqa: BLE001
+                errors.append(e)
+        ts = [threading.Thread(target=work, args=(k,)) for k in range(6)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(errors, [])
+        self.assertFalse(cache.broken)
+        self.assertEqual(len(cache.existing()), 120)
 
     def test_python_version_check(self):
         too_old = self.mod.python_too_old

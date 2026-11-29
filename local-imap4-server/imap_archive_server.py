@@ -21,9 +21,10 @@ All settings live in imap_archive_server.ini next to this script (every option i
 documented there). Usage:
 
     ./imap_archive_server.py                     # run the server
-    ./imap_archive_server.py --set-password USER # create/change an account's password
+    ./imap_archive_server.py --set-password USER [--password-stdin] # create/change an account's password
     ./imap_archive_server.py --verify            # check every file's size/SHA-256, then exit
     ./imap_archive_server.py --verify --account USER   # ... for one account only
+    ./imap_archive_server.py --build-cache [--account USER]   # fill the metadata cache up front
     ./imap_archive_server.py --check-config      # validate the .ini, accounts, TLS, passwords; no server
     ./imap_archive_server.py --check-config --strict --check-bind
     ./imap_archive_server.py -v                  # run with debug logging
@@ -63,10 +64,14 @@ import os
 import re
 import signal
 import sqlite3
+import shutil
 import socket
 import ssl
+import threading
 import time
-from collections import Counter, OrderedDict, deque
+import zlib
+import urllib.parse
+from collections import Counter, OrderedDict, deque, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -153,6 +158,7 @@ class ArchiveBackend:
             raise SystemExit(f"{meta_path}: schema_version {version!r} is not supported "
                              f"for {app} (this server reads schema {wanted})")
         self.application = app
+        self.meta = None            # a MetaCache when [server] metadata_cache is on
         # Gmail repositories record "mailbox"; IMAP repositories record "username" and "host".
         self.mailbox = meta.get("mailbox") or (
             f"{meta.get('username')} on {meta.get('host')}" if meta.get("username") else None)
@@ -246,6 +252,16 @@ class ArchiveBackend:
             msgs.append(Msg(mid, os.path.join(self.msg_root, shard, fn), size, sha,
                             parse_date(idate, imported), frozenset(flags)))
         return self.uidvalidity, msgs
+
+    def iter_messages(self):
+        """Every message in the repository as a Msg without flags or dates (ignores
+        hide_folders): for --build-cache."""
+        with closing(self._db()) as db:
+            for r in db.execute(
+                    "SELECT m.message_id, s.directory_name, m.filename, m.message_size, m.sha256 "
+                    "FROM messages m JOIN message_shards s ON s.shard_id = m.shard_id "
+                    "ORDER BY m.message_id"):
+                yield Msg(r[0], os.path.join(self.msg_root, r[1], r[2]), r[3], r[4], None)
 
     def all_messages(self):
         """Every message in the repository (ignores hide_folders; used by --verify).
@@ -362,6 +378,14 @@ class Loaded:
         self.raw = raw
         self._parsed = None
         self._text = None
+        self._tree = None
+
+    @property
+    def tree(self):
+        """The message's MIME structure as byte ranges (see MimePart)."""
+        if self._tree is None:
+            self._tree = scan_mime(self.raw)
+        return self._tree
 
     @property
     def parsed(self):
@@ -440,37 +464,138 @@ def envelope(m):
     ]) + b")"
 
 
-def split_hdr(raw):
-    i = raw.find(b"\r\n\r\n")
-    return (raw[:i + 4], raw[i + 4:]) if i >= 0 else (raw, b"")
+MAX_MIME_DEPTH = 100          # deeper multipart/message nesting is treated as one opaque part
+_HEADER_END = re.compile(rb"\r?\n\r?\n")
 
 
-def part_raw(part):
-    return crlf(part.as_bytes())
+class MimePart:
+    """One MIME entity (a whole message, a body part or an embedded message) located inside the
+    stored message bytes. Every offset indexes `raw`, so nothing is ever regenerated: what
+    BODY[n] returns is exactly what the importer stored.
+
+        start .. hdr_end    the header block, including the blank line that ends it
+        hdr_end .. end      the body; for a part inside a multipart it stops before the line
+                            break that belongs to the next boundary delimiter (RFC 2046)
+        msg                 email.message.Message parsed from the header block alone
+        children            list of MimePart for a multipart with at least one delimiter, else None
+        embedded            the MimePart of the message inside a message/rfc822 part, else None
+    """
+    __slots__ = ("raw", "start", "hdr_end", "end", "msg", "children", "embedded")
+
+    def __init__(self, raw, start, hdr_end, end, msg):
+        self.raw, self.start, self.hdr_end, self.end, self.msg = raw, start, hdr_end, end, msg
+        self.children = self.embedded = None
+
+    @property
+    def header(self):
+        return self.raw[self.start:self.hdr_end]
+
+    @property
+    def body(self):
+        return self.raw[self.hdr_end:self.end]
+
+    @property
+    def size(self):
+        return self.end - self.hdr_end
+
+    @property
+    def lines(self):
+        return self.raw.count(b"\n", self.hdr_end, self.end)
 
 
-def part_body(part):
-    if not part.is_multipart():
-        p = part.get_payload(decode=False)
-        if isinstance(p, str):
+def _strip_one_break(raw, end, floor):
+    """`end` moved back over the single line break that belongs to the next delimiter."""
+    if end - 2 >= floor and raw[end - 2:end] == b"\r\n":
+        return end - 2
+    if end - 1 >= floor and raw[end - 1:end] == b"\n":
+        return end - 1
+    return end
+
+
+def scan_mime(raw, start=0, end=None, parent_subtype=None, depth=0):
+    """Locate the MIME structure of raw[start:end] without copying or regenerating anything.
+
+    Follows the same rules as Python's email parser for well-formed messages (boundary lines
+    are `--boundary` or `--boundary--` followed only by blanks; text before the first delimiter
+    and after the closing one is ignored; a part in a multipart/digest without a Content-Type is
+    a message/rfc822) so that BODYSTRUCTURE is unchanged, but it records byte offsets instead of
+    building payload copies. A multipart whose boundary never appears, and nesting deeper than
+    MAX_MIME_DEPTH, are treated as a single part. Only \\n and \\r\\n are line breaks.
+    """
+    if end is None:
+        end = len(raw)
+    if raw[start:start + 1] == b"\n" and start < end:
+        hdr_end = start + 1
+    elif raw[start:start + 2] == b"\r\n" and start + 2 <= end:
+        hdr_end = start + 2
+    else:
+        m = _HEADER_END.search(raw, start, end)
+        hdr_end = m.end() if m else end
+    msg = email.message_from_bytes(raw[start:hdr_end])
+    if parent_subtype == "digest" and msg.get("Content-Type") is None:
+        msg.set_default_type("message/rfc822")
+    part = MimePart(raw, start, hdr_end, end, msg)
+    maintype, subtype = msg.get_content_maintype(), msg.get_content_subtype()
+    if depth >= MAX_MIME_DEPTH:
+        return part
+    if maintype == "multipart":
+        boundary = msg.get_boundary()
+        if boundary:
             try:
-                p = p.encode("ascii", "surrogateescape")
+                bb = boundary.encode("ascii", "surrogateescape")
             except UnicodeEncodeError:
-                p = p.encode("utf-8", "replace")
-        return crlf(bytes(p))
-    return split_hdr(part_raw(part))[1]
+                bb = boundary.encode("utf-8", "replace")
+            delim = re.compile(rb"^--" + re.escape(bb) + rb"(--)?[ \t]*(?:\r?\n|\Z)", re.M)
+            found = list(delim.finditer(raw, hdr_end, end))
+            if found:
+                kids, part_start = [], None
+                for m in found:
+                    if part_start is not None:
+                        kids.append(scan_mime(raw, part_start,
+                                              _strip_one_break(raw, m.start(), part_start),
+                                              subtype, depth + 1))
+                        part_start = None
+                    if m.group(1):          # the closing delimiter: the rest is epilogue
+                        break
+                    part_start = m.end()
+                else:                       # no closing delimiter: the last part runs to the end
+                    if part_start is not None:
+                        kids.append(scan_mime(raw, part_start, end, subtype, depth + 1))
+                if kids:                    # a multipart with no parts at all stays one opaque part
+                    part.children = kids
+    elif maintype == "message" and subtype == "rfc822":
+        part.embedded = scan_mime(raw, hdr_end, end, None, depth + 1)
+    return part
 
 
-def get_part(msg, path):
-    for n in path:
-        if msg.is_multipart():
-            subs = msg.get_payload()
-            if n < 1 or n > len(subs):
-                return None
-            msg = subs[n - 1]
-        elif n != 1:
+def message_parts(e):
+    """The numbered parts of a message: a multipart's children, otherwise the message itself,
+    which is its only part (number 1)."""
+    return e.children if e.children is not None else [e]
+
+
+def sub_parts(part):
+    """The parts nested inside a numbered part: a multipart's children; for a message/rfc822 part
+    the parts of the attached message (so 3.1 is the first part of the message attached as
+    part 3); for anything else the part itself, as its only part."""
+    if part.children is not None:
+        return part.children
+    if part.embedded is not None:
+        return message_parts(part.embedded)
+    return [part]
+
+
+def find_part(root, path):
+    """The MimePart that a part number such as [2, 1] refers to in a message, or None."""
+    kids = message_parts(root)
+    cur = None
+    for i, n in enumerate(path):
+        if i:
+            kids = sub_parts(cur)
+        if n < 1 or n > len(kids):
             return None
-    return msg
+        cur = kids[n - 1]
+    return cur
 
 
 def params(part, header):
@@ -493,25 +618,26 @@ def disposition(p):
 
 
 def bodystructure(p, ext):
-    maintype, subtype = p.get_content_maintype(), p.get_content_subtype()
-    if p.is_multipart() and maintype == "multipart":
-        out = b"".join(bodystructure(c, ext) for c in p.get_payload())
+    """BODYSTRUCTURE (ext=True) or BODY (ext=False) of a MimePart; sizes and line counts are the
+    sizes of the bytes BODY[n] returns."""
+    msg = p.msg
+    maintype, subtype = msg.get_content_maintype(), msg.get_content_subtype()
+    if p.children is not None:
+        out = b"".join(bodystructure(c, ext) for c in p.children)
         out += b" " + q(subtype.upper())
         if ext:
-            out += b" " + params(p, "content-type") + b" " + disposition(p) + b" NIL NIL"
+            out += b" " + params(msg, "content-type") + b" " + disposition(msg) + b" NIL NIL"
         return b"(" + out + b")"
-    body = part_body(p)
-    f = [q(maintype.upper()), q(subtype.upper()), params(p, "content-type"),
-         q(hdr(p, "Content-ID")), q(hdr(p, "Content-Description")),
-         q((hdr(p, "Content-Transfer-Encoding") or "7BIT").upper()),
-         b"%d" % len(body)]
-    if maintype == "message" and subtype == "rfc822" and p.is_multipart():
-        inner = p.get_payload(0)
-        f += [envelope(inner), bodystructure(inner, ext), b"%d" % body.count(b"\n")]
+    f = [q(maintype.upper()), q(subtype.upper()), params(msg, "content-type"),
+         q(hdr(msg, "Content-ID")), q(hdr(msg, "Content-Description")),
+         q((hdr(msg, "Content-Transfer-Encoding") or "7BIT").upper()),
+         b"%d" % p.size]
+    if p.embedded is not None:
+        f += [envelope(p.embedded.msg), bodystructure(p.embedded, ext), b"%d" % p.lines]
     elif maintype == "text":
-        f.append(b"%d" % body.count(b"\n"))
+        f.append(b"%d" % p.lines)
     if ext:
-        f += [b"NIL", disposition(p), b"NIL", b"NIL"]
+        f += [b"NIL", disposition(msg), b"NIL", b"NIL"]
     return b"(" + b" ".join(f) + b")"
 
 
@@ -522,13 +648,19 @@ BODYRE = re.compile(r"BODY(?:\.PEEK)?\[(.*)\](?:<(\d+)(?:\.(\d+))?>)?$", re.I | 
 
 
 def filter_headers(head, names, negate):
-    fields = re.split(rb"\r\n(?=[^ \t])", head.rstrip(b"\r\n"))
+    fields = re.split(rb"\r?\n(?=[^ \t])", head.rstrip(b"\r\n"))
     kept = [f for f in fields
             if f and ((f.split(b":", 1)[0].strip().decode("latin-1").upper() in names) != negate)]
-    return (b"\r\n".join(kept) + b"\r\n\r\n") if kept else b"\r\n"
+    return (b"\r\n".join(f.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n") for f in kept)
+            + b"\r\n\r\n") if kept else b"\r\n"
 
 
 def section_data(L, spec):
+    """The bytes for BODY[spec], cut straight out of the stored message (RFC 3501 6.4.5).
+
+    n.MIME is the header of part n itself. HEADER, HEADER.FIELDS[.NOT] and TEXT apply to a whole
+    message: the top-level one, or the message attached as a message/rfc822 part. For any other
+    part they fall back to that part's own header and body, as before."""
     if spec == "":
         return L.raw
     m = SPEC.match(spec.strip())
@@ -536,22 +668,23 @@ def section_data(L, spec):
         raise Err("BAD", "bad section specifier")
     path, kind, flist = m.groups()
     kind = kind.upper() if kind else None
+    root = L.tree
     if path is None:
-        head, body = split_hdr(L.raw)
+        target = root
     else:
-        part = get_part(L.parsed, [int(x) for x in path.split(".")])
+        part = find_part(root, [int(x) for x in path.split(".")])
         if part is None:
             return b""
-        head, body = split_hdr(part_raw(part))[0], part_body(part)
         if kind is None:
-            return body
+            return part.body
+        target = part if kind == "MIME" else (part.embedded or part)
     if kind in ("HEADER", "MIME"):
-        return head
+        return target.header
     if kind == "TEXT":
-        return body
+        return target.body
     if kind and kind.startswith("HEADER.FIELDS"):
         names = {x.strip('"').upper() for x in (flist or "").split()}
-        return filter_headers(head, names, kind.endswith("NOT"))
+        return filter_headers(target.header, names, kind.endswith("NOT"))
     raise Err("BAD", "bad section specifier")
 
 
@@ -766,6 +899,177 @@ FLAG_NAMES = {"SEEN": "\\Seen", "ANSWERED": "\\Answered", "FLAGGED": "\\Flagged"
 MACROS = {"ALL": ["FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE"],
           "FAST": ["FLAGS", "INTERNALDATE", "RFC822.SIZE"],
           "FULL": ["FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE", "BODY"]}
+
+
+# ============================================================================
+# Metadata cache (optional, off by default): [server] metadata_cache = true
+# ============================================================================
+CACHE_FORMAT = 1               # bump when envelope()/bodystructure()/scan_mime() output changes
+CACHE_COLUMNS = ("From", "To", "Cc", "Bcc", "Subject")   # headers the metadata searches look at
+_COLUMN_NAMES = tuple(c.lower() for c in CACHE_COLUMNS)
+MetaRow = namedtuple("MetaRow", "envelope bs bs_basic header cols")
+
+
+def compute_meta(raw, tree=None):
+    """Everything the cache stores for one message, computed from the message bytes.
+
+    envelope / bs / bs_basic are the exact bytes FETCH sends for ENVELOPE, BODYSTRUCTURE and BODY;
+    header is the zlib-compressed top-level header block (it answers BODY[HEADER],
+    RFC822.HEADER and BODY[HEADER.FIELDS ...]); cols holds the decoded text of the headers in
+    CACHE_COLUMNS (None when absent), which is what the FROM/TO/CC/BCC/SUBJECT searches compare.
+    """
+    tree = tree or scan_mime(raw)
+    msg = tree.msg
+    cols = []
+    for name in CACHE_COLUMNS:
+        v = hdr(msg, name)
+        cols.append(None if v is None else dec(v))
+    return MetaRow(envelope(msg), bodystructure(tree, True), bodystructure(tree, False),
+                   zlib.compress(tree.header, 6), tuple(cols))
+
+
+class MetaCache:
+    """A per-account SQLite file of derived message metadata, kept OUTSIDE the repository.
+
+    It only ever holds data that can be recomputed from the repository, so it can be deleted at
+    any time. An entry is valid only while the message's id, size and SHA-256 are the ones in
+    the repository; anything else is ignored and replaced. The cache can never make a request
+    fail: on a real error it switches itself off for the rest of the run (one warning) and the
+    server carries on reading the message files. Thread-safe: every thread has its own SQLite
+    connection (WAL mode, so readers and a writer run side by side) and its own write buffer.
+    """
+    FLUSH_AT = 200              # buffered rows that trigger a write
+
+    def __init__(self, path, name):
+        self.path, self.name = path, name
+        self.local = threading.local()
+        self.lock = threading.Lock()
+        self.broken = False
+        self.last_error = ""
+        self.hits = self.misses = self.writes = self.errors = 0
+        try:
+            os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+            self._setup()
+        except (OSError, sqlite3.Error) as e:
+            self._fail(e)
+
+    # ---- plumbing ------------------------------------------------------------------------
+    def _connect(self):
+        c = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        return c
+
+    def _conn(self):
+        c = getattr(self.local, "conn", None)
+        if c is None:
+            c = self.local.conn = self._connect()
+        return c
+
+    def _setup(self):
+        for attempt in (1, 2):
+            try:
+                c = self._connect()
+                try:
+                    c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    c.execute("CREATE TABLE IF NOT EXISTS msg(message_id INTEGER PRIMARY KEY, "
+                              "sha256 TEXT NOT NULL, size INTEGER NOT NULL, envelope BLOB NOT NULL, "
+                              "bs BLOB NOT NULL, bs_basic BLOB NOT NULL, header BLOB NOT NULL, "
+                              "c_from TEXT, c_to TEXT, c_cc TEXT, c_bcc TEXT, c_subject TEXT)")
+                    stamp = f"{CACHE_FORMAT}/py{sys.version_info[0]}.{sys.version_info[1]}"
+                    row = c.execute("SELECT value FROM meta WHERE key='stamp'").fetchone()
+                    if row is None or row[0] != stamp:
+                        if row is not None:
+                            log.info("metadata cache for %s was built by another version (%s); "
+                                     "starting empty", self.name, row[0])
+                        c.execute("BEGIN IMMEDIATE")
+                        c.execute("DELETE FROM msg")
+                        c.execute("INSERT OR REPLACE INTO meta VALUES('stamp', ?)", (stamp,))
+                        c.execute("COMMIT")
+                finally:
+                    c.close()
+                return
+            except sqlite3.DatabaseError as e:
+                damaged = ("not a database" in str(e) or "malformed" in str(e)
+                           or "corrupt" in str(e).lower())
+                if not damaged or attempt == 2:
+                    raise
+                log.warning("metadata cache for %s is damaged (%s); recreating it", self.name, e)
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        os.remove(self.path + suffix)
+                    except OSError:
+                        pass
+
+    def _fail(self, e):
+        transient = isinstance(e, sqlite3.OperationalError) and any(
+            w in str(e).lower() for w in ("locked", "busy"))
+        with self.lock:
+            self.errors += 1
+            self.last_error = str(e)
+            if transient or self.broken:
+                return
+            self.broken = True
+        log.warning("metadata cache for account %s is switched off for this run: %s "
+                    "(the server keeps working from the message files)", self.name, e)
+
+    # ---- use -----------------------------------------------------------------------------
+    def get(self, m):
+        """The cached MetaRow for message m, or None (not cached, stale, or cache off)."""
+        if self.broken:
+            return None
+        try:
+            r = self._conn().execute(
+                "SELECT sha256, size, envelope, bs, bs_basic, header, c_from, c_to, c_cc, c_bcc, "
+                "c_subject FROM msg WHERE message_id=?", (m.uid,)).fetchone()
+        except (sqlite3.Error, OSError) as e:
+            self._fail(e)
+            return None
+        if r is None or r[0] != m.sha256.lower() or r[1] != m.size:
+            with self.lock:
+                self.misses += 1
+            return None
+        with self.lock:
+            self.hits += 1
+        return MetaRow(r[2], r[3], r[4], r[5], tuple(r[6:11]))
+
+    def put(self, m, meta):
+        """Queue an entry; it is written when FLUSH_AT rows are waiting or on flush()."""
+        buf = getattr(self.local, "buf", None)
+        if buf is None:
+            buf = self.local.buf = []
+        buf.append((m.uid, m.sha256.lower(), m.size, meta.envelope, meta.bs, meta.bs_basic,
+                    meta.header, *meta.cols))
+        if len(buf) >= self.FLUSH_AT:
+            self.flush()
+
+    def flush(self):
+        rows = getattr(self.local, "buf", None)
+        self.local.buf = []
+        if not rows or self.broken:
+            return
+        try:
+            c = self._conn()
+            c.execute("BEGIN IMMEDIATE")
+            c.executemany("INSERT OR REPLACE INTO msg VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            c.execute("COMMIT")
+            with self.lock:
+                self.writes += len(rows)
+        except (sqlite3.Error, OSError) as e:
+            try:
+                self._conn().execute("ROLLBACK")
+            except (sqlite3.Error, OSError):
+                pass
+            self._fail(e)
+
+    def existing(self):
+        """{message_id: (sha256, size)} for everything cached (used by --build-cache)."""
+        try:
+            return {r[0]: (r[1], r[2]) for r in
+                    self._conn().execute("SELECT message_id, sha256, size FROM msg")}
+        except (sqlite3.Error, OSError) as e:
+            self._fail(e)
+            return {}
 
 
 class Stats:
@@ -1211,6 +1515,62 @@ class Session:
     cmd_create = cmd_delete = cmd_rename = _ro
 
     # ---- selected: FETCH / SEARCH -----------------------------------------
+    def meta_for(self, m):
+        """The cached metadata of message m (read from the message and cached on a miss), or None
+        when the metadata cache is off or has switched itself off."""
+        cache = self.backend.meta
+        if cache is None or cache.broken:
+            return None
+        row = cache.get(m)
+        if row is None:
+            L = self.loaded(m)
+            row = compute_meta(L.raw, L.tree)
+            # Only a file that matches its recorded size and hash may be cached: entries are keyed
+            # by those values, so a damaged file must not leave wrong metadata behind.
+            if len(L.raw) == m.size and hashlib.sha256(L.raw).hexdigest() == m.sha256.lower():
+                cache.put(m, row)
+        return row
+
+    def flush_cache(self):
+        if self.backend is not None and self.backend.meta is not None:
+            self.backend.meta.flush()
+
+    def section_bytes(self, m, spec):
+        """BODY[spec] for message m; top-level header sections come from the cache when it is on."""
+        head = self._cached_header(m, spec)
+        return head if head is not None else section_data(self.loaded(m), spec)
+
+    def _cached_header(self, m, spec):
+        if self.backend.meta is None:
+            return None
+        mm = SPEC.match(spec.strip())
+        if not mm:
+            return None
+        path, kind, flist = mm.groups()
+        kind = kind.upper() if kind else None
+        if path is not None or kind not in ("HEADER", "MIME", "HEADER.FIELDS", "HEADER.FIELDS.NOT"):
+            return None
+        meta = self.meta_for(m)
+        if meta is None:
+            return None
+        head = zlib.decompress(meta.header)
+        if kind in ("HEADER", "MIME"):
+            return head
+        names = {x.strip('"').upper() for x in (flist or "").split()}
+        return filter_headers(head, names, kind.endswith("NOT"))
+
+    def header_text(self, m, name):
+        """Decoded text of header `name` of message m (None if absent), cached when possible."""
+        meta = self.meta_for(m)
+        if meta is not None:
+            low = name.lower()
+            if low in _COLUMN_NAMES:
+                return meta.cols[_COLUMN_NAMES.index(low)]
+            v = hdr(email.message_from_bytes(zlib.decompress(meta.header)), name)
+        else:
+            v = hdr(self.loaded(m).tree.msg, name)
+        return None if v is None else dec(v)
+
     def loaded(self, m):
         L = self.cache.get(m.uid)
         if L is not None:
@@ -1241,20 +1601,25 @@ class Session:
             return b'INTERNALDATE "' + fmt_date(m.internaldate).encode() + b'"'
         if u == "RFC822.SIZE":
             return b"RFC822.SIZE %d" % self.msg_size(m)
-        L = self.loaded(m)
         if u == "ENVELOPE":
-            return b"ENVELOPE " + envelope(L.parsed)
+            meta = self.meta_for(m)
+            if meta is not None:
+                return b"ENVELOPE " + meta.envelope
+            return b"ENVELOPE " + envelope(self.loaded(m).tree.msg)
         if u in ("BODYSTRUCTURE", "BODY"):
-            return u.encode() + b" " + bodystructure(L.parsed, u == "BODYSTRUCTURE")
+            meta = self.meta_for(m)
+            if meta is not None:
+                return u.encode() + b" " + (meta.bs if u == "BODYSTRUCTURE" else meta.bs_basic)
+            return u.encode() + b" " + bodystructure(self.loaded(m).tree, u == "BODYSTRUCTURE")
         legacy = {"RFC822": "", "RFC822.HEADER": "HEADER", "RFC822.TEXT": "TEXT"}
         if u in legacy:
-            d = section_data(L, legacy[u])
+            d = self.section_bytes(m, legacy[u])
             return u.encode() + b" {%d}\r\n" % len(d) + d
         mm = BODYRE.match(it)
         if not mm:
             raise Err("BAD", f"unsupported fetch item {it}")
         spec, origin, size = mm.groups()
-        d = section_data(L, spec)
+        d = self.section_bytes(m, spec)
         label = f"BODY[{spec}]"
         if origin is not None:
             o = int(origin)
@@ -1273,19 +1638,22 @@ class Session:
         """
         out, size, error = [], 0, None
         end = time.monotonic() + FETCH_SLICE_SECONDS
-        while pos < len(targets):
-            i, m = targets[pos]
-            try:
-                parts = [self.fetch_item(m, it) for it in items]
-            except Exception as e:      # re-raised by the caller, after the earlier responses
-                error = e
-                break
-            resp = b"* %d FETCH (" % i + b" ".join(parts) + b")\r\n"
-            out.append(resp)
-            size += len(resp)
-            pos += 1
-            if time.monotonic() >= end or size >= FETCH_SLICE_BYTES:
-                break
+        try:
+            while pos < len(targets):
+                i, m = targets[pos]
+                try:
+                    parts = [self.fetch_item(m, it) for it in items]
+                except Exception as e:  # re-raised by the caller, after the earlier responses
+                    error = e
+                    break
+                resp = b"* %d FETCH (" % i + b" ".join(parts) + b")\r\n"
+                out.append(resp)
+                size += len(resp)
+                pos += 1
+                if time.monotonic() >= end or size >= FETCH_SLICE_BYTES:
+                    break
+        finally:
+            self.flush_cache()
         return out, pos, error
 
     async def _fetch(self, a, uid_mode):
@@ -1340,9 +1708,9 @@ class Session:
             needle = needle.lower()
 
             def pred(i, m):
-                v = hdr(self.loaded(m).parsed, name)
+                v = self.header_text(m, name)
                 # RFC 3501: an empty string matches every message that has the header.
-                return v is not None and needle in dec(v).lower()
+                return v is not None and needle in v.lower()
             return pred
 
         def one(d=0):
@@ -1411,13 +1779,16 @@ class Session:
         """Evaluate pred on self.msgs[pos:] for about SEARCH_SLICE_SECONDS; return the next pos."""
         msgs = self.msgs
         end = time.monotonic() + SEARCH_SLICE_SECONDS
-        while pos < len(msgs):
-            m = msgs[pos]
-            pos += 1
-            if pred(pos, m):
-                hits.append(m.uid if uid_mode else pos)
-            if time.monotonic() >= end:
-                break
+        try:
+            while pos < len(msgs):
+                m = msgs[pos]
+                pos += 1
+                if pred(pos, m):
+                    hits.append(m.uid if uid_mode else pos)
+                if time.monotonic() >= end:
+                    break
+        finally:
+            self.flush_cache()
         return pos
 
     async def _search(self, a, uid_mode):
@@ -1463,7 +1834,8 @@ DEFAULT_CONFIG = os.path.join(SCRIPT_DIR, "imap_archive_server.ini")
 GLOBAL_SCHEMA = {
     "server": {"host": "0.0.0.0", "port": "1143", "allow_networks": "",
                "cache_messages": "16", "verify_on_read": "true",
-               "login_timeout": "120", "idle_timeout": "1800", "max_connections": "100"},
+               "login_timeout": "120", "idle_timeout": "1800", "max_connections": "100",
+               "metadata_cache": "false", "state_dir": "state"},
     "tls": {"cert": "", "key": "", "port": "", "also_plain": "false"},
     "auth": {"password_file": "imap_archive_server.passwd", "login_fail_limit": "5",
              "login_fail_window": "300", "login_block_seconds": "600", "no_throttle_networks": ""},
@@ -1493,6 +1865,8 @@ class Config:
     login_timeout: int = 120    # seconds a client has to log in; 0 = no limit
     idle_timeout: int = 1800    # seconds a logged-in client may be silent; 0 = no limit
     max_connections: int = 100  # simultaneous connections; 0 = no limit
+    metadata_cache: bool = False    # keep ENVELOPE/BODYSTRUCTURE/headers in state_dir
+    state_dir: str = ""         # server-owned folder for derived data (never inside a repository)
     cert: str = ""
     key: str = ""
     tls_port: int = 0           # 0 = not set: [server] port itself carries TLS when a cert is set
@@ -1579,6 +1953,9 @@ def load_config(path):
     def as_list(v):
         return [x.strip() for x in re.split(r"[,\n]", v) if x.strip()]
 
+    cache_raw = get("server", "metadata_cache").lower()
+    if cache_raw not in ("true", "false", "yes", "no", "on", "off", "1", "0"):
+        raise SystemExit(f"{path}: [server] metadata_cache must be true or false, got {cache_raw!r}")
     verify_raw = get("server", "verify_on_read").lower()
     if verify_raw not in ("true", "false", "yes", "no", "on", "off", "1", "0"):
         raise SystemExit(f"{path}: [server] verify_on_read must be true or false, "
@@ -1647,6 +2024,8 @@ def load_config(path):
         idle_timeout=as_int("server", "idle_timeout", 0, 86400),
         max_connections=as_int("server", "max_connections", 0, 100000),
         verify_on_read=verify_raw in ("true", "yes", "on", "1"),
+        metadata_cache=cache_raw in ("true", "yes", "on", "1"),
+        state_dir=rpath(get("server", "state_dir")),
         cert=cert, key=key, tls_port=tls_port, also_plain=also_plain,
         password_file=rpath(get("auth", "password_file")),
         login_fail_limit=as_int("auth", "login_fail_limit", 0, 1000),
@@ -1658,6 +2037,83 @@ def load_config(path):
         stats_interval=as_int("logging", "stats_interval", 0, 86400),
         slow_command_seconds=as_float("logging", "slow_command_seconds", 0, 86400),
     )
+
+
+def cache_path(cfg, name):
+    return os.path.join(cfg.state_dir, urllib.parse.quote(name, safe="") + ".meta.sqlite")
+
+
+def attach_caches(cfg, accounts):
+    """Give every account its MetaCache when [server] metadata_cache is on."""
+    if not cfg.metadata_cache:
+        return
+    for name, acct in accounts.items():
+        acct.backend.meta = MetaCache(cache_path(cfg, name), name)
+        if not acct.backend.meta.broken:
+            log.info("metadata cache on for account %s: %s", name, cache_path(cfg, name))
+
+
+def _say(text):
+    print(text, flush=True)         # flushed: a long run must show progress even when piped
+
+
+def build_cache_cmd(cfg, only=None, out=_say):
+    """--build-cache: fill the metadata cache for every message, safe to run while the server
+    runs and to interrupt (it resumes where it stopped). It works whether or not
+    `metadata_cache` is switched on in the .ini (the server only *uses* the cache when it is on).
+    Exit status 0; 1 if any message could not be cached or the cache cannot be written."""
+    accounts = build_accounts(cfg, with_passwords=False)
+    names = [only.strip().lower()] if only else list(accounts)
+    for n in names:
+        if n not in accounts:
+            raise SystemExit(f"no such account {n!r}; configured: {', '.join(accounts)}")
+    rc = 0
+    for n in names:
+        backend = accounts[n].backend
+        cache = MetaCache(cache_path(cfg, n), n)
+        out(f"== {n} ({backend.mailbox}) -> {cache.path} ==")
+        if cache.broken:
+            out(f"  cannot use this cache file: {cache.last_error}")
+            out(f"  check that {cfg.state_dir} can be created and written by this user, or set "
+                "'state_dir' in the .ini")
+            rc = 1
+            continue
+        have = cache.existing()
+        total = built = skipped = failed = 0
+        started = last = time.monotonic()
+        with closing(backend._db()) as db:
+            expected = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        out(f"  {expected:,} messages in the repository, {len(have):,} already in the cache")
+        for m in backend.iter_messages():
+            total += 1
+            if have.get(m.uid) == (m.sha256.lower(), m.size):
+                skipped += 1
+                continue
+            try:
+                raw = load_raw(m.path)
+                if len(raw) != m.size or hashlib.sha256(raw).hexdigest() != m.sha256.lower():
+                    raise ValueError("does not match its recorded size/SHA-256 (see --verify)")
+                cache.put(m, compute_meta(raw))
+                built += 1
+            except (OSError, ValueError) as e:
+                failed += 1
+                out(f"  FAILED {m.path}: {getattr(e, 'strerror', None) or e}")
+            if time.monotonic() - last >= 5:
+                last = time.monotonic()
+                out(f"  {total:,} of {expected:,} checked: {built:,} built, {skipped:,} already cached, "
+                    f"{failed:,} failed")
+        cache.flush()
+        if cache.broken:
+            out(f"  the cache could not be written: {cache.last_error}")
+            rc = 1
+        out(f"  done: {total:,} messages, {built:,} built, {skipped:,} already cached, "
+            f"{failed:,} failed, {time.monotonic() - started:.1f} s")
+        if failed:
+            rc = 1
+    if not cfg.metadata_cache:
+        out("note: metadata_cache is off in " + cfg.path + ", so the server will not use this cache "
+            "until you set 'metadata_cache = true' under [server]")
+    return rc
 
 
 def build_accounts(cfg, with_passwords):
@@ -1684,16 +2140,24 @@ def build_accounts(cfg, with_passwords):
     return accounts
 
 
-def set_password_cmd(cfg, user):
+def set_password_cmd(cfg, user, from_stdin=False):
+    """Create or change an account's password. from_stdin (--password-stdin) reads one line from
+    standard input without prompting, for scripts: getpass() would read from the terminal even
+    when input is piped, so a script could not feed it."""
     user = user.strip().lower()
     if user not in cfg.accounts:
         raise SystemExit(f"no [account:{user}] section in {cfg.path}; configured accounts: "
                          + ", ".join(sorted(cfg.accounts)))
-    pw = getpass.getpass(f"New password for {user}: ")
-    if not pw:
-        raise SystemExit("password must not be empty")
-    if getpass.getpass("Repeat password: ") != pw:
-        raise SystemExit("passwords do not match")
+    if from_stdin:
+        pw = sys.stdin.readline().rstrip("\r\n")
+        if not pw:
+            raise SystemExit("password must not be empty (--password-stdin reads one line from standard input)")
+    else:
+        pw = getpass.getpass(f"New password for {user}: ")
+        if not pw:
+            raise SystemExit("password must not be empty")
+        if getpass.getpass("Repeat password: ") != pw:
+            raise SystemExit("passwords do not match")
     if len(pw) < 8:
         print("warning: that password is short (under 8 characters)", file=sys.stderr)
     set_passwd_entry(cfg.password_file, user, hash_password(pw))
@@ -1837,6 +2301,35 @@ def check_accounts(cfg, startup=False):
     return out
 
 
+def check_state(cfg):
+    """Findings about the folder for derived data (only when the metadata cache is on)."""
+    if not cfg.metadata_cache:
+        return []
+    out, d = [], os.path.realpath(cfg.state_dir)
+    for name, ac in cfg.accounts.items():
+        repo = os.path.realpath(ac.repo_path)
+        try:
+            if os.path.commonpath([d, repo]) == repo:
+                out.append((FAIL, f"state_dir {cfg.state_dir} is inside the repository of account "
+                                  f"{name}: the server never writes into a repository"))
+        except ValueError:
+            pass
+    ancestor = d
+    while not os.path.exists(ancestor) and os.path.dirname(ancestor) != ancestor:
+        ancestor = os.path.dirname(ancestor)
+    if not os.access(ancestor, os.W_OK | os.X_OK):
+        out.append((FAIL, f"metadata cache is on but {cfg.state_dir} cannot be created or written "
+                          f"(no write access to {ancestor})"))
+    else:
+        free = shutil.disk_usage(ancestor).free
+        present = [f for f in os.listdir(d) if f.endswith(".meta.sqlite")] if os.path.isdir(d) else []
+        used = sum(os.path.getsize(os.path.join(d, f)) for f in present)
+        out.append((OK, f"metadata cache is on: state_dir {cfg.state_dir} ({free / 2**30:.1f} GB free"
+                        + (f", {used / 2**20:.1f} MB used by {len(present)} cache file(s)" if present else "")
+                        + ")"))
+    return out
+
+
 def check_bind(cfg):
     out = []
     for port, tls in listeners_for(cfg):
@@ -1863,7 +2356,7 @@ def run_check_config(path, strict=False, bind=False, out=print):
         out("0 checks passed; the configuration could not be read")
         return 2
     out(f"  {OK:<4}  configuration {path} is valid: {len(cfg.accounts)} account(s)")
-    findings = check_tls(cfg) + check_passwords(cfg) + check_accounts(cfg)
+    findings = check_tls(cfg) + check_passwords(cfg) + check_accounts(cfg) + check_state(cfg)
     if bind:
         findings += check_bind(cfg)
     for level, text in findings:
@@ -1885,6 +2378,9 @@ def startup_checks(cfg):
             log.warning("startup check: %s", text)
         elif level == FAIL:
             failures.append(text)
+    for level, text in check_state(cfg):         # the cache never stops the server: warnings only
+        if level in (WARN, FAIL):
+            log.warning("startup check: %s", text)
     if failures:
         raise SystemExit("startup check failed:\n  " + "\n  ".join(failures))
 
@@ -1898,6 +2394,16 @@ async def serve(cfg, accounts):
     # password hashing uses, so a login flood cannot starve readers (or the other way round).
     executor = ThreadPoolExecutor(max_workers=WORKER_THREADS, thread_name_prefix="imapd")
     stats = Stats()
+    caches = [a.backend.meta for a in accounts.values() if a.backend.meta is not None]
+
+    def stats_line():
+        line = stats.line(len(writers))
+        if caches:
+            line += (f" meta_hits={sum(c.hits for c in caches)} "
+                     f"meta_misses={sum(c.misses for c in caches)} "
+                     f"meta_writes={sum(c.writes for c in caches)} "
+                     f"meta_errors={sum(c.errors for c in caches)}")
+        return line
     throttle = LoginThrottle(cfg.login_fail_limit, cfg.login_fail_window, cfg.login_block_seconds,
                              cfg.no_throttle_networks)
 
@@ -1964,7 +2470,7 @@ async def serve(cfg, accounts):
             pass
     if hasattr(signal, "SIGUSR1"):                 # `kill -USR1 <pid>` writes the statistics now
         try:
-            loop.add_signal_handler(signal.SIGUSR1, lambda: log.info(stats.line(len(writers))))
+            loop.add_signal_handler(signal.SIGUSR1, lambda: log.info(stats_line()))
         except NotImplementedError:
             pass
     stats_task = None
@@ -1972,12 +2478,12 @@ async def serve(cfg, accounts):
         async def stats_loop():
             while True:
                 await asyncio.sleep(cfg.stats_interval)
-                log.info(stats.line(len(writers)))
+                log.info(stats_line())
         stats_task = asyncio.ensure_future(stats_loop())
     await stop.wait()
     if stats_task:
         stats_task.cancel()
-        log.info(stats.line(len(writers)))         # final figures
+        log.info(stats_line())                     # final figures
     log.info("shutting down (%d open connection(s))", len(writers))
     for server in servers:
         server.close()
@@ -1997,9 +2503,16 @@ def main():
                     help="path to the .ini file (default: imap_archive_server.ini beside the script)")
     ap.add_argument("--set-password", metavar="LOGIN",
                     help="create or change the password for an account, then exit")
+    ap.add_argument("--password-stdin", action="store_true",
+                    help="with --set-password: read the password from one line of standard input "
+                         "instead of prompting (for scripts)")
     ap.add_argument("--verify", action="store_true",
                     help="check every message file against its recorded size/SHA-256, then exit")
-    ap.add_argument("--account", metavar="LOGIN", help="with --verify: check only this account")
+    ap.add_argument("--build-cache", action="store_true",
+                    help="fill the metadata cache for every message, then exit; resumable, safe while "
+                         "the server runs (the server only uses it when [server] metadata_cache is on)")
+    ap.add_argument("--account", metavar="LOGIN",
+                    help="with --verify or --build-cache: only this account")
     ap.add_argument("--check-config", action="store_true",
                     help="validate the .ini, accounts, repositories, TLS and passwords, then exit "
                          "(exit 0: no failures, 1: failures, 2: configuration unreadable)")
@@ -2011,6 +2524,8 @@ def main():
     args = ap.parse_args()
     if (args.strict or args.check_bind) and not args.check_config:
         ap.error("--strict and --check-bind only apply with --check-config")
+    if args.password_stdin and not args.set_password:
+        ap.error("--password-stdin only applies with --set-password")
     if args.check_config:
         sys.exit(run_check_config(args.config, args.strict, args.check_bind))
     cfg = load_config(args.config)
@@ -2018,7 +2533,7 @@ def main():
                         filename=cfg.log_file or None,
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.set_password:
-        sys.exit(set_password_cmd(cfg, args.set_password))
+        sys.exit(set_password_cmd(cfg, args.set_password, args.password_stdin))
     if args.verify:
         accounts = build_accounts(cfg, with_passwords=False)
         names = [args.account.strip().lower()] if args.account else list(accounts)
@@ -2030,8 +2545,11 @@ def main():
             print(f"== {n} ({accounts[n].backend.mailbox}) ==")
             rc |= verify(accounts[n].backend)
         sys.exit(rc)
+    if args.build_cache:
+        sys.exit(build_cache_cmd(cfg, args.account))
     accounts = build_accounts(cfg, with_passwords=True)
     startup_checks(cfg)
+    attach_caches(cfg, accounts)
     try:
         asyncio.run(serve(cfg, accounts))
     except KeyboardInterrupt:   # Ctrl-C before the signal handlers were installed

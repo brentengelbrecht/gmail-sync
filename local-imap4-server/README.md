@@ -48,6 +48,7 @@ configuration file.
 - [Supported IMAP features](#supported-imap-features)
 - [Security recommendations](#security-recommendations)
 - [Troubleshooting](#troubleshooting)
+- [Metadata cache (optional)](#metadata-cache-optional)
 - [Known limitations](#known-limitations)
 - [Tests](#tests)
 - [Files](#files)
@@ -170,12 +171,17 @@ password file is protected with mode `600`:
 chmod 600 imap_archive_server.passwd
 ```
 
-If standard input is not a terminal, the two passwords are read from standard
-input, one per line. This allows scripting:
+For scripting, add `--password-stdin`: the password is read from one line of
+standard input and nothing is prompted for.
 
 ```bash
-printf 'the-password\nthe-password\n' | python3 imap_archive_server.py --set-password work
+printf '%s\n' 'the-password' | python3 imap_archive_server.py --set-password work --password-stdin
 ```
+
+(Without `--password-stdin` the program asks through the terminal even when input
+is piped, so a script run from an interactive shell would wait for you to type.
+Older versions of this program documented piping two lines instead; that only
+works when there is no terminal at all, for example under cron.)
 
 Typing a password literally in a shell command can leave it in shell history,
 so use the interactive prompt unless you are scripting in a suitably protected
@@ -215,6 +221,8 @@ settings inline; the tables below summarise them.
 | | `login_timeout` | `120` | Seconds a new connection has to log in, counted from when it connects (0 to 86400; 0 = no limit). |
 | | `idle_timeout` | `1800` | Seconds a logged-in client may send nothing before it is disconnected with `* BYE Autologout` (0 to 86400; 0 = no limit). |
 | | `max_connections` | `100` | Most simultaneous connections (0 to 100000; 0 = no limit). Extra connections receive `* BYE Too many connections`. |
+| | `metadata_cache` | `false` | Keep ENVELOPE, BODYSTRUCTURE, header blocks and search text in `state_dir` so big folders open fast. See [Metadata cache](#metadata-cache-optional). |
+| | `state_dir` | `state` | Folder for the cache files; relative paths are resolved against the `.ini`. Must not be inside a repository. |
 | `[tls]` | `cert` | empty | PEM certificate. Setting it enables implicit TLS. Empty means no TLS. |
 | | `key` | empty | PEM private key; may be empty if the key is included in the certificate file. |
 | | `port` | empty | Dedicated TLS port, e.g. `1993`. Requires `cert`. If empty, TLS (when enabled) uses `[server] port`. |
@@ -327,7 +335,7 @@ remain valid.
 
 ```text
 imap_archive_server.py [--config PATH] [--set-password LOGIN]
-                       [--verify [--account LOGIN]]
+                       [--password-stdin] [--verify [--account LOGIN]]
                        [--check-config [--strict] [--check-bind]] [-v]
 ```
 
@@ -335,7 +343,10 @@ imap_archive_server.py [--config PATH] [--set-password LOGIN]
 |---|---|
 | `--config PATH` | Use a different `.ini` file. The default is `imap_archive_server.ini` beside the script. |
 | `--set-password LOGIN` | Create or change an account password, then exit. |
+| `--password-stdin` | With `--set-password`: read the password from one line of standard input instead of prompting (for scripts). |
 | `--verify` | Check every message file in every configured account, print any problems, then exit. |
+| `--build-cache` | Fill the [metadata cache](#metadata-cache-optional) for every message, then exit. Works whether or not `metadata_cache` is on (the server only uses the cache when it is), prints progress as it goes, is resumable, and is safe while the server runs. |
+| `--account LOGIN` | With `--verify` or `--build-cache`: only this account. |
 | `--account LOGIN` | With `--verify`, check only this account. |
 | `--check-config` | Check the `.ini`, every account's repository, TLS and passwords, print one line per check, then exit. Starts nothing and writes nothing. |
 | `--strict` | With `--check-config`: warnings count as failures too. |
@@ -574,6 +585,25 @@ and `BODY[...]` / `BODY.PEEK[...]` sections, including:
 - Partial ranges such as `<0.2048>`
 - The `ALL`, `FAST` and `FULL` macros
 
+#### How parts are cut and numbered
+
+Every part is cut straight out of the stored message bytes, so `BODY[2]` is
+exactly what the importer saved, byte for byte (nothing is re-encoded, re-folded
+or changed to CRLF), and the sizes in `BODYSTRUCTURE` are the lengths of the bytes
+`BODY[n]` returns. A part inside a multipart ends before the line break that
+belongs to the next boundary line (RFC 2046). Numbering follows RFC 3501 section
+6.4.5:
+
+- `BODY[n]` is the body of part n; `BODY[n.MIME]` is part n's own header.
+- A `message/rfc822` part is a message attached to a message. `BODY[3]` is the
+  attached message (header and body), `BODY[3.HEADER]` and
+  `BODY[3.HEADER.FIELDS (...)]` are *its* header, `BODY[3.TEXT]` is *its* body, and
+  `BODY[3.1]`, `BODY[3.2]` are the parts inside it.
+- A message that is not a multipart has one part, `1`.
+- Items in a `multipart/digest` that have no `Content-Type` are attached messages.
+- A multipart whose boundary never appears, or that is nested more than 100
+  levels deep, is treated as a single part.
+
 ### SEARCH keys
 
 Supported search keys include:
@@ -719,6 +749,68 @@ CPU, so a heavy request may make everything somewhat slower, but not unresponsiv
 Log files do not contain command arguments. If a command fails unexpectedly,
 only its tag and command name are logged, never a password.
 
+## Metadata cache (optional)
+
+Off by default. With `metadata_cache = true` the server keeps, for every message it
+has had to read, the results that are slow to produce and are asked for again and
+again: `ENVELOPE`, `BODYSTRUCTURE` and `BODY`, the header block (which answers
+`BODY[HEADER]`, `RFC822.HEADER` and `BODY[HEADER.FIELDS ...]`) and the decoded
+From/To/Cc/Bcc/Subject text that `FROM`, `TO`, `CC`, `BCC`, `SUBJECT` and `HEADER`
+searches compare. Message bodies, `BODY[1]`, `SEARCH BODY` and `SEARCH TEXT` still
+read the message files.
+
+It lives in one small SQLite file per account in `state_dir` (`state/` beside the
+`.ini` by default), never inside a repository. What to know:
+
+- **It cannot change an answer.** Each entry is tied to the message's id, size and
+  SHA-256 from the repository and is ignored (and replaced) if any of them changes;
+  a message whose file does not match its recorded size and hash is never cached.
+  The test suite runs the same commands with the cache off, cold and warm, on a
+  corpus of awkward messages, and requires identical replies.
+- **It cannot make a request fail.** If the file cannot be opened or written (disk
+  full, read-only folder, damaged file) the server logs one warning, switches the
+  cache off for that run and keeps serving from the message files. A damaged cache
+  file is deleted and recreated on start-up.
+- **It is disposable.** Delete `state_dir` whenever you like; it is rebuilt as
+  messages are used. The server also starts empty if the cache was written by a
+  different cache format or Python version.
+- **Filling it.** It fills as messages are used: the first pass over a folder is
+  about 1.5 times slower than without the cache, later passes are much faster, also
+  after a restart. To pay that cost up front, run
+  `./imap_archive_server.py --build-cache` (optionally `--account LOGIN`). It prints
+  progress, skips what is already cached, reports files that are missing or do not
+  match their record, and can be interrupted and run again. It is safe while the
+  server is running.
+- **Disk use** is about the compressed header block (2-4 KB for real mail; about
+  1 KB for short headers) plus roughly 0.5 KB per message. For the three archives
+  this was built for (about 3,700 messages) that is around 15 MB.
+  `tools/inspect_repository.py` estimates it for your own mail.
+- **Writes.** While it fills, the cache writes many small transactions. That is
+  kinder to an SSD than to an SD card, but fine on either.
+- **Statistics.** With the cache on, the `stats:` line gains `meta_hits`,
+  `meta_misses`, `meta_writes` and `meta_errors`.
+
+Measured on a development machine with a synthetic archive of 4,000 messages
+(170 MB, about a third with attachments), time in seconds for a whole-folder
+command, cache off / cold (first pass) / warm:
+
+| Command | Off | Cold | Warm |
+|---|---:|---:|---:|
+| `FETCH 1:* (ENVELOPE)` | 2.4 | 3.5 | 0.2 |
+| `FETCH 1:* (BODYSTRUCTURE)` | 1.9 | 0.1 | 0.1 |
+| `UID FETCH 1:* (BODY.PEEK[HEADER.FIELDS (From Subject Date)])` | 1.7 | 0.2 | 0.2 |
+| `SEARCH FROM ...` | 1.6 | 0.04 | 0.04 |
+| `SEARCH SUBJECT ...` | 1.5 | 0.04 | 0.04 |
+| `SEARCH BODY ...` | 3.3 | 3.2 | 3.3 |
+
+(`BODYSTRUCTURE` and the others are fast on the first pass here because the
+`ENVELOPE` pass before them had already filled the cache.) A Raspberry Pi will be
+slower in absolute terms. To get your own figures before deciding whether to switch the
+cache on, copy `tests/bench.py` (it is a single self-contained file) to the Pi next to
+`imap_archive_server.py` and run `python3 bench.py --messages 20000`; use
+`--server PATH` if the server script is elsewhere. It works in a temporary folder and
+touches nothing else.
+
 ## Known limitations
 
 - **The inbox name is reported as stored.** `INBOX` is matched case-insensitively in `SELECT`, `EXAMINE`,
@@ -741,15 +833,13 @@ only its tag and command name are logged, never a password.
   parallelised across cores.
 - Opening a very large folder for the first time can be slow. Mail clients
   commonly request `ENVELOPE` and `BODYSTRUCTURE` for every message, and the
-  server parses those from the message files. Parsed results are cached per
-  connection, not persisted between server runs.
-- `message/rfc822` attachments are returned as whole message parts. Numeric
-  part paths can descend into an embedded message when Python's email parser
-  exposes it as a multipart payload; behavior depends on how the message is
-  represented by the parser.
-- Headers of nested MIME parts (for example `BODY[2.MIME]`) are regenerated by
-  Python's `email` library and may differ in line folding from the original
-  bytes. Top-level headers and message bodies are served from the stored bytes.
+  server reads those from the message files. Parsed results are kept per
+  connection; the optional [metadata cache](#metadata-cache-optional) keeps them
+  between connections and restarts.
+- Only `\n` and `\r\n` are recognised as line breaks when cutting MIME parts; a
+  message that uses a bare `\r` as a line break is not split into parts.
+- A `message/*` part other than `message/rfc822` (for example
+  `message/delivery-status`) is one opaque part.
 - Gmail labels containing `/` appear as slash-delimited folder names, but
   parent folders are not synthesised. Some clients may display the hierarchy
   oddly.
@@ -777,7 +867,10 @@ The suite covers the read-only protocol (LIST, STATUS, SELECT, FETCH sections,
 SEARCH keys, refusals), authentication, account isolation, timeouts and limits,
 oversized or garbage input, damaged archives (`--verify`, `INTEGRITY MISMATCH`),
 implicit TLS, clean shutdown, and responsiveness of other clients while one
-client runs a heavy FETCH or SEARCH. It also covers the `stats:` counters and
+client runs a heavy FETCH or SEARCH. It also covers the MIME scanner (including
+random well-formed messages with known part boundaries, damaged-message fuzzing
+and the RFC 3501 numbering example), the metadata cache (replies identical with it
+off, cold and warm; failure handling; `--build-cache`), and the `stats:` counters and
 slow-command log, the parser limits, failed-login throttling and `--check-config`
 (and the startup checks). The login-throttling tests take a few seconds each
 because every failed login is delayed by one second; the whole suite takes about
@@ -789,7 +882,14 @@ is printed:
 
 ```bash
 python3 tests/compare_servers.py /path/to/old/imap_archive_server.py
+python3 tests/compare_mime.py /path/to/old/imap_archive_server.py   # how messages are cut into parts
+python3 tests/bench.py --messages 20000                              # timings, cache off/cold/warm (a single file: it can be copied to the Pi on its own)
 ```
+
+`compare_mime.py` asks both servers for `BODYSTRUCTURE`, `BODY`, `ENVELOPE` and 88
+section specifiers on each of 45 awkward messages (missing or odd boundaries, bare
+LF, 8-bit parts, digests, attached messages inside attached messages, hundreds of
+parts, ...) and lists every reply that differs.
 
 Set `ARCHIVE_SERVER=/path/to/imap_archive_server.py` to run the test suite against
 a different copy of the script.
@@ -801,6 +901,7 @@ a different copy of the script.
 | `imap_archive_server.py` | The server (one Python file, standard library only). |
 | `imap_archive_server.ini` | Configuration file, with settings documented inline. |
 | `imap_archive_server.passwd` | Created by `--set-password`; stores salted password hashes, one line per account. Protect it with `chmod 600`. |
+| `tests/bench.py`, `tests/compare_mime.py`, `tests/mime_corpus.py` | Benchmark (cache off/cold/warm), MIME-cutting comparison between two versions, and the corpus of awkward messages they use. |
 | `tools/inspect_repository.py` | Read-only report on a repository: how Gmail IDs and thread IDs are stored, and an estimate of disk space for optional future state files. |
 | `tests/` | Automated tests (`test_server.py`), the synthetic-repository builder, and `compare_servers.py`. |
 | `README.md` | This user guide. |

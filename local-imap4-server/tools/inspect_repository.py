@@ -308,12 +308,12 @@ def main():
     print(f"  Measured on the sample: compressed header block {avg_hdr_z:,.0f} B per message; "
           f"decoded text is {100 * text_ratio:.0f}% of raw message size.")
     # metadata cache (P1): measured header part + assumed per-row overhead (ASSUMPTION, see below)
-    lo = total_msgs * (avg_hdr_z + 1000)
-    hi = total_msgs * (avg_hdr_z + 2500)
-    print(f"\n  Metadata cache (P1):  {human(lo)} to {human(hi)}")
-    print("     = messages x (measured compressed header + 1.0-2.5 KB for the envelope, body structure,\n"
-          "       search columns and SQLite overhead). The 1.0-2.5 KB is an ASSUMPTION until P1 exists\n"
-          "       and can be measured.")
+    lo = total_msgs * (avg_hdr_z + 400)
+    hi = total_msgs * (avg_hdr_z + 1500)
+    print(f"\n  Metadata cache (metadata_cache = true):  {human(lo)} to {human(hi)}")
+    print("     = messages x (measured compressed header + 0.4-1.5 KB for the envelope, body structure,\n"
+          "       search text and SQLite overhead). The cache measured about 0.5 KB of that overhead per\n"
+          "       message on synthetic mail; real mail with many attachments or recipients is higher.")
     # change log (P3)
     print(f"  Change log (P3):      about {human(total_msgs * 40)} for the remembered flag state, plus"
           f" ~40 bytes per later change")

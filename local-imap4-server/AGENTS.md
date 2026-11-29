@@ -165,11 +165,13 @@ the server logs a warning (some clients misparse it) but still serves it as is.
 Consequence: `RFC822.SIZE` comes from the database with no file read, so listing
 a folder does not touch every file for sizes.
 
-Caveat: for **sub-parts** (`BODY[2]`, `BODYSTRUCTURE` sizes, `BODY[2.MIME]`) the
-code uses Python's `email` package, applying `crlf()` and regenerating part
-headers with `as_bytes()`. For CRLF files this is consistent, but sub-part
-headers may differ in folding from the original bytes. Top-level header and body
-come from the raw bytes. Don't "fix" the top level to use the parsed form.
+Sub-parts are cut from the raw bytes too (since 2026-11-27): `scan_mime()` records byte offsets
+(`MimePart`: `start`, `hdr_end`, `end`, children, embedded message) and `BODY[n]`, `BODY[n.MIME]`,
+`BODY[n.HEADER]`, `BODY[n.TEXT]` and the sizes in `BODYSTRUCTURE` are all slices of `Loaded.raw`.
+Nothing is regenerated through `email` any more. Python's `email` package is still used for two
+things only: parsing each entity's *header block* (`MimePart.msg`, header-only) for Content-Type
+parameters, Content-ID, ENVELOPE values and the digest default type, and decoding text parts for
+`SEARCH BODY`/`TEXT` (`Loaded.parsed`). Don't reintroduce `as_bytes()` or `crlf()` for parts.
 
 ### Integrity checking
 - `--verify`: standalone check of every message (existence, size, SHA-256),
@@ -415,14 +417,24 @@ protection).
 - Client literals (`{n}` / `{n+}`) are read in `read_command()` and folded into
   quoted strings (max 10 MB). `LITERAL+` is **not** advertised though `{n+}` is
   tolerated.
-- `section_data()` regex handles `HEADER`, `HEADER.FIELDS[.NOT] (...)`, `TEXT`,
-  `MIME`, numeric paths, and the empty section. Numeric paths use `get_part()`,
-  which treats a non-multipart message as having a single part `1`. The Python
-  email parser exposes an embedded `message/rfc822` message as a multipart
-  payload, so numeric paths can descend into its embedded parts.
-- `BODYSTRUCTURE` is built recursively; `message/rfc822` parts include the inner
-  envelope and structure. Extension data (disposition, language) is included for
-  `BODYSTRUCTURE`, omitted for `BODY`.
+- `section_data()` (regex `SPEC`) handles `HEADER`, `HEADER.FIELDS[.NOT] (...)`, `TEXT`, `MIME`,
+  numeric paths and the empty section by slicing `Loaded.tree` (the `scan_mime()` result).
+  Numbering is RFC 3501 6.4.5 (`message_parts()`, `sub_parts()`, `find_part()`): a message that is not a
+  multipart has one part `1`; the parts of a `message/rfc822` part are the parts of the attached message,
+  so `3.1` is the first part inside message 3, `3.HEADER`/`3.TEXT` are the attached message's header and
+  body, `3.MIME` is part 3's own header. For a part that is not `message/rfc822`, `n.HEADER` and `n.TEXT`
+  fall back to the part's own header and body (tolerant, as before). A top-level `message/rfc822` message
+  has the attached message as its part `1`.
+- `scan_mime()` follows the email parser's rules for well-formed messages (boundary lines are
+  `--boundary[--]` plus blanks, text before the first and after the closing delimiter is ignored, a digest
+  item without Content-Type is a `message/rfc822`) so BODYSTRUCTURE stays the same. A part ends before the
+  line break that belongs to the next delimiter; with no closing delimiter the last part runs to the end of
+  the message. Only `\n` and `\r\n` are line breaks. A multipart with no usable boundary or no parts, and
+  nesting deeper than `MAX_MIME_DEPTH` (100), stay one opaque part. Only `message/rfc822` is descended
+  into; other `message/*` types are leaves.
+- `BODYSTRUCTURE` (`bodystructure(MimePart, ext)`) is built recursively; `message/rfc822` parts include the
+  inner envelope and structure. Sizes are `end - hdr_end` and lines are `\n` counts of the same bytes.
+  Extension data (disposition, language) is included for `BODYSTRUCTURE`, omitted for `BODY`.
 - `ENVELOPE` header values are unfolded but left MIME-encoded (clients decode
   `=?utf-8?...?=` themselves). Non-ASCII/special strings are sent as literals.
 - `SEARCH` evaluates predicates over the in-memory message list; header searches
@@ -464,13 +476,47 @@ one-second failed-login delay). Details:
   `ParserLimitTests` (nesting/NOT/OR/item limits, no traceback, long message sets), `LoginThrottleTests`
   (block, expiry, reset on success, exempt network, window, off switch), `CheckConfigTests`
   (`--check-config` outcomes and exit codes, TLS, bind, startup refusal/warnings), `InboxCaseTests`,
-  `UnitTests` (including the throttle logic with a fake clock, `parse_set`/`in_set` against a naive scan,
-  `python_too_old`).
+  `MimeScannerTests` (offsets consistent on the corpus, scanner output equals what 300 random messages were
+  built from, shape agrees with the email parser, sizes equal the bytes fetch returns, 2,500 damaged-message
+  mutations never crash, the RFC 3501 6.4.5 numbering example, 8-bit parts, LF-only, digests, depth limit),
+  `MimeServerTests`, `MetaCacheTests` (cache off/cold/warm identical on 100 messages and two repository layouts,
+  restart, no files needed for cached metadata, stale and damaged entries, unusable and damaged cache files,
+  `state_dir` rules), `BuildCacheTests`, `UnitTests` (including the throttle logic with a fake clock,
+  `parse_set`/`in_set` against a naive scan, `python_too_old`, `MetaCache` behaviour and thread safety).
   The harness passes `auth_opts`, `logging_opts` and `tls_opts` through to the generated `.ini`.
 - `tests/compare_servers.py OLD.py [NEW.py]` sends ~130 commands to two versions of the script over the
   same repository and prints every reply that differs. Run it before and after any refactoring of the
-  protocol or MIME code; it is the main safety net for "don't change behaviour" work. The only known
-  intended difference from the pre-test-suite version is the empty-string `HEADER` search fix.
+  protocol or MIME code; it is the main safety net for "don't change behaviour" work. Against the version
+  before the MIME scanner it reports 11 differences, all of them in the list of intended differences below;
+  against the current version it must report none.
+- `tests/compare_mime.py OLD.py [NEW.py] [--only NAME] [--show N]` does the same for the MIME corpus
+  (`tests/mime_corpus.py`: 45 awkward messages x `BODYSTRUCTURE`, `BODY`, `ENVELOPE`, `RFC822.HEADER`,
+  `RFC822.TEXT` and 88 section specifiers). Use it before changing `scan_mime()` or the section code, and
+  read every difference. `mime_corpus.generate(rnd)` builds random well-formed messages whose part
+  boundaries are known, which `MimeScannerTests` checks the scanner against; add new awkward cases to the
+  corpus, not just to a test.
+- Setting a password from a script: use `--set-password LOGIN --password-stdin`, never piped input to the
+  prompting form. `getpass.getpass()` reads the real terminal (`/dev/tty`) when one exists and ignores a pipe, so
+  piped input only works without a terminal. The harness uses `--password-stdin`; `tests/bench.py` (standalone)
+  writes the hash with the server's own `hash_password`/`set_passwd_entry`. This was found when `bench.py` was
+  run from an interactive shell on the Pi and silently set the wrong password.
+- `tests/bench.py` (not in the normal run) times whole-folder commands with the cache off/cold/warm and
+  `--build-cache`; run it on the Pi before deciding the cache default. It is deliberately a single
+  self-contained file (its own repository builder, server launcher and client, `--server PATH`), because the
+  owner copies single files to the Pi; do not make it import from `tests/`.
+- **Intended differences, MIME scanner release (2026-11-27)** against the version before it (each was
+  checked in `compare_mime.py` output): (1) `BODY[n.HEADER]`, `n.TEXT`, `n.k` for attached `message/rfc822`
+  parts follow RFC 3501 numbering (old: the part's own header, the whole attached message, an extra level);
+  (2) sub-parts are the exact stored bytes, so the old regeneration artifacts are gone: 8-bit text in a
+  non-UTF-8 charset was re-encoded as UTF-8 (wrong bytes and size), bare LF in a part became CRLF (and sizes
+  counted it), the final line break after a nested multipart was added back, a header block without a blank
+  line got one, a part without headers returned its body as its MIME header, digest items had a bogus size,
+  an empty attached message had size 2; (3) the last part of a multipart with no closing delimiter keeps its
+  final line break; (4) top-level `BODY[HEADER]`/`BODY[TEXT]` of an LF-only message are cut at the first blank
+  line (old: whole message / empty); a message that starts with a blank line has an empty header; (5) a
+  top-level `message/rfc822` message has the attached message as part `1`; (6) a multipart with no parts is one
+  opaque part with its exact body; (7) nesting deeper than 100 is cut off. Earlier release: empty-string
+  `HEADER` search needs the header to exist.
 - The latency tests assert generous bounds (worst NOOP latency under 0.5 s) so they should not be flaky
   on a Pi, but they are timing-based; if one fails on slow hardware, look at the printed numbers first.
 - `run_server_test.py` (older) needs the importer modules and a fake IMAP server that are not in this
@@ -502,15 +548,13 @@ Gotchas for writing tests:
    time).
 2c. Optional `SIGHUP` reload of the password file and account list.
 3. Refresh on `NOOP`/`CHECK` with `EXISTS` for live-sync visibility.
-3b. Byte-offset MIME scanner (slice `BODY[n]`, `BODY[n.MIME]` and `BODYSTRUCTURE` sizes from the stored
-   bytes instead of regenerating them through `email`). Pin behaviour with `compare_servers.py` first;
-   `BODY[n.HEADER]`/`BODY[n.TEXT]` of an embedded `message/rfc822` part are also still wrong.
+3b. (done 2026-11-27: byte-offset MIME scanner, see section 4 and "Intended differences" in section 6.)
 4. Confirm the `internal_date` format against real data and simplify
    `parse_date()`.
 5. STARTTLS, `NAMESPACE`, `IDLE` (only if some client needs them).
 6. Folder polish: parent `\Noselect` entries, special-use attributes
    (`\Sent`, `\Trash`, `\Junk`, `\All`), a rename map for Gmail system labels.
-7. Descending into `message/rfc822` parts; `SENTSINCE`/`KEYWORD` search keys.
+7. `SENTSINCE`/`KEYWORD` search keys. (Descending into `message/rfc822` parts is done.)
 8. If write features are ever added: sidecar UID table (see section 4), and a
    design for where local flags/folder changes are stored without fighting the
    importer.
@@ -518,7 +562,39 @@ Gotchas for writing tests:
 ### Done from the spec doc (2026-11-27)
 Statistics and slow-command logging (H4), login throttling (H1), parser limits (H2, parser part only: the
 per-IP connection cap, a command-rate limit and a configurable literal size are not done), `--check-config`
-and startup checks (H3), and the Python 3.11 startup check. Notes on each are in section 4.
+and startup checks (H3), the Python 3.11 startup check, the offset-based MIME scanner (Q8) and the
+metadata cache (P1) with `--build-cache`. Notes on each are in section 4.
+
+### Metadata cache (P1; `[server] metadata_cache`, default off; `[server] state_dir`)
+`MetaCache` (one SQLite file per account, `state_dir/<url-quoted login>.meta.sqlite`, WAL +
+`synchronous=NORMAL`) stores per message: ENVELOPE bytes, BODYSTRUCTURE and BODY bytes, the zlib-compressed
+top-level header block, and the decoded text of `CACHE_COLUMNS` (From, To, Cc, Bcc, Subject). `compute_meta()`
+builds a `MetaRow` from the message bytes; the cache-off paths compute the same things with the same functions,
+which is what makes cached and uncached replies identical. Rules to keep:
+- **Validity key:** `message_id` + `sha256` + `size` from the repository. Anything else is a miss and is
+  overwritten. Only messages whose file matches its recorded size and SHA-256 are ever stored (`meta_for()`).
+- **Derived data only, outside the repository.** `check_state()` refuses a `state_dir` inside a repository.
+- **Never fails a request.** `MetaCache._fail()` switches it off for the run with one warning (lock/busy errors
+  are transient and only counted). A damaged file is deleted and recreated. `broken` makes every call return
+  None, so callers fall back to the message files.
+- **Format stamp:** `CACHE_FORMAT` + Python major.minor; a mismatch empties the cache. BUMP `CACHE_FORMAT` when
+  `envelope()`, `bodystructure()` or `scan_mime()` output changes, or stale entries will be served.
+- **Threads:** a connection and a write buffer per thread (`threading.local`); `put()` buffers, `flush()` writes
+  (called at the end of every `_fetch_chunk`/`_search_chunk`, or at 200 rows). Counters are updated under a lock.
+- **Served from the cache:** ENVELOPE, BODYSTRUCTURE, BODY, `RFC822.HEADER`, top-level `BODY[HEADER]`,
+  `BODY[MIME]`, `BODY[HEADER.FIELDS[.NOT] ...]`, and the FROM/TO/CC/BCC/SUBJECT/HEADER search keys
+  (`Session.header_text()`; other header names are parsed from the cached header block). Everything else reads the
+  file. `fetch_item()` no longer loads the file up front, so a cache hit opens nothing.
+- **Deviation from the spec doc:** the search columns are stored decoded but NOT case-folded; the query folds
+  (`.lower()`, as before), so the cache has no dependency on the future `TextRules` object. When Q1 introduces
+  `TextRules`, cached text is still valid; only comparisons change.
+- `--build-cache` (`build_cache_cmd`): resumable (skips valid entries), reports missing/mismatching files, safe
+  while the server runs. It deliberately works even when `metadata_cache` is off (an explicit command should not
+  refuse; it prints a note that the server will not use the cache until the option is on), flushes every line
+  (output may be piped) and prints why a cache file cannot be used (`MetaCache.last_error`). `Stats`' line gets `meta_*` fields only when a cache is on.
+- Measured on a development machine, 4,000 messages / 170 MB: ENVELOPE pass 2.4 s off, 3.5 s cold, 0.2 s warm;
+  header searches 1.6 s off, 0.04 s warm; about 1.4 KB per message on disk (synthetic short headers; real
+  headers compress to 2-4 KB). `tests/bench.py` produces these figures; run it on the Pi.
 
 ### Decisions already made about the backlog (owner, 2026-11-25)
 - The web client is the only required client; priorities follow from that
@@ -535,7 +611,9 @@ and startup checks (H3), and the Python 3.11 startup check. Notes on each are in
   refresh interval is configurable in the `.ini`.
 - A future `state_dir` may live on an SD card or an SSD; use
   `tools/inspect_repository.py` to estimate its size for a real archive.
-- Not yet decided: whether the metadata cache should default to on.
+- Not yet decided: whether the metadata cache should default to on. The cache exists now (default off);
+  decide after running `tests/bench.py` on the Pi. Measured so far (development machine): first pass 1.5x slower,
+  later passes 10-40x faster, 1.4 KB per message on synthetic mail.
 - **Repository types (owner, 2026-11-25):** archives will not all be Gmail; some will be generic IMAP
   (`imap-local-repository`) and some Outlook (either archived over IMAP through the generic importer, or
   through a new importer type that is not defined yet). Every feature must work on every supported type

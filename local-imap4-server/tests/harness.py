@@ -19,6 +19,15 @@ SERVER_PY = os.environ.get("ARCHIVE_SERVER") or os.path.join(os.path.dirname(HER
                                                              "imap_archive_server.py")
 
 
+def _server_module():
+    """The server script (SERVER_PY as it is now) imported as a module; nothing runs on import."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("imapd_harness_module", SERVER_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -54,8 +63,12 @@ class ServerProc:
         with open(self.ini, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         for login, (_path, password, _extra) in accounts.items():
-            r = self.run("--set-password", login, input=f"{password}\n{password}\n")
-            assert r.returncode == 0, r.stderr
+            # Write the hash with the server's own functions, which every version has. (The
+            # --set-password prompt uses getpass, which reads the real terminal even when input is
+            # piped and would block when the tests are run from an interactive shell; and older
+            # versions, used by compare_servers.py, have no --password-stdin.)
+            mod = _server_module()
+            mod.set_passwd_entry(self.pw, login, mod.hash_password(password))
         self.proc = None
 
     def run(self, *args, **kw):
