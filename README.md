@@ -20,22 +20,25 @@ repository code. No App Password or IMAP authentication is used.
 
 ## 1. What the importer does
 
--   Creates a local repository on the first run. Later runs scan the full
-    Gmail message listing but import only messages not already stored locally.
--   Lists messages with `includeSpamTrash=False`, matching Gmail's All
-    Mail scan and excluding Spam and Trash.
+-   Creates a local repository and does a full Gmail scan on the first
+    run. Later runs process only the changes reported by the Gmail History
+    API since the saved checkpoint.
+-   Excludes Spam and Trash unless you run it with
+    `--include-spam-trash`.
 -   Retrieves new messages in Gmail's `raw` format and stores the
     decoded RFC 2822/MIME bytes as message files. Attachments remain
     part of the MIME message.
 -   Stores each Gmail message once, even when it has multiple Gmail
     labels.
 -   Records Gmail labels separately from local folder memberships. Initial
-    label memberships are copied locally; later Gmail label changes update
-    memberships in mapped local folders for messages already stored.
+    label memberships are copied locally; later Gmail label changes received
+    through the History API update memberships in mapped local folders.
     Memberships in local-only folders are preserved.
+-   Sets each message's local read and starred flags from Gmail's `UNREAD`
+    and `STARRED` labels.
 -   Does not delete local messages when they disappear from Gmail. When a
     Gmail label is removed, its mapped local-folder membership is removed;
-    memberships in local-only folders and `ALL EMAIL` are preserved.
+    memberships in local-only folders are preserved.
 -   Provides the `delete_local_message()` module function for explicit
     local deletion: it removes the message file, canonical database record
     and folder memberships, and records a tombstone to prevent later
@@ -45,12 +48,11 @@ repository code. No App Password or IMAP authentication is used.
     relying on RFC 822 `Message-ID` headers.
 -   Stores metadata in SQLite and message files in shards containing at
     most 500 messages each.
--   Maintains `ALL EMAIL` as a normal persisted local folder, with a
-    `folder_messages` relationship for every active message. Existing
-    repositories are backfilled automatically; new imports receive
-    membership as part of the import transaction.
+-   Files every active message in exactly one of `ALL EMAIL`, `SPAM` or
+    `TRASH`, according to its Gmail labels. Existing repositories are
+    re-filed automatically.
 -   Stores file size and SHA-256 information and checks repository file
-    integrity before an incremental sync.
+    integrity before a sync of an existing repository.
 -   Uses SQLite WAL mode and full synchronous writes.
 -   Creates supporting indexes for message shard lookup and
     Gmail-label-to-local-folder lookup.
@@ -60,7 +62,7 @@ repository code. No App Password or IMAP authentication is used.
 The importer does not write to Gmail. The OAuth scope is read-only:
 `https://www.googleapis.com/auth/gmail.readonly`.
 
-The message scan excludes Spam and Trash (`includeSpamTrash=False`).
+By default the message scan excludes Spam and Trash.
 Gmail drafts are a separate Gmail API resource and are not explicitly
 extracted by this version. Gmail account configuration (such as filters,
 forwarding rules and signatures) is also outside the current
@@ -81,12 +83,17 @@ run the script:
 python -m pip install --upgrade \
   google-api-python-client \
   google-auth \
-  google-auth-oauthlib
+  google-auth-oauthlib \
+  requests
 ```
 
 `google-auth-oauthlib` is needed for the one-time personal Gmail
 authorisation command. The normal OAuth import on the Pi uses the saved
 token and does not open a browser.
+
+If you run `--authorise` on Windows, use Python 3.13 or later. The script
+sets file permissions with `os.fchmod`, which earlier Windows versions of
+Python do not provide.
 
 ## 3. Choose the authentication flow
 
@@ -230,7 +237,7 @@ script:
 
 ``` bash
 python -m pip install --upgrade \
-  google-api-python-client google-auth google-auth-oauthlib
+  google-api-python-client google-auth google-auth-oauthlib requests
 
 python gmail_local_repository_api.py \
   --authorise \
@@ -354,6 +361,19 @@ silently switch accounts.
 |`GMAIL_OAUTH_TOKEN_FILE`|         Yes  | Path to the token JSON created by `--authorise` and transferred to the Pi.|
 
 
+### Import options
+
+| Option | Description |
+|---|---|
+| `--include-spam-trash` | Also download Gmail Spam and Trash into the `SPAM` and `TRASH` folders. Off by default. |
+
+``` bash
+python gmail_local_repository_api.py --include-spam-trash
+```
+
+Add the flag to any cron job or service that should keep downloading Spam
+and Trash.
+
 ### Authorisation command options
 
 |  Option          | Required with `--authorise` |  Description   |
@@ -381,108 +401,131 @@ DB_LOCATION/<URL-encoded-email-address>/
 ```
 
 -   A missing or empty account directory starts an initial import.
--   A recognised repository starts a sync that scans Gmail's message
-    list and imports only messages not already present locally.
--   This version still performs a full Gmail message-list scan on each
-    run; Gmail History API checkpoint-based incremental scanning has not
-    been implemented.
+-   A recognised repository starts a sync from its saved Gmail History API
+    checkpoint. If it has no checkpoint, a full scan is run.
 -   A non-empty directory that is not a recognised complete repository
     is rejected.
--   The current database/marker schema version is `2`. Version `1`
-    repositories are migrated to version `2` when opened; version `2`
-    repositories are used as-is. Other marker schema versions are rejected.
+-   The current database/marker schema version is `3`. Version `1` and
+    `2` repositories are migrated to version `3` when opened. Other schema
+    versions are rejected. A migrated repository has no History checkpoint,
+    so its next sync runs a full scan.
 -   A message is stored once, regardless of the number of Gmail labels
     attached to it.
--   `ALL EMAIL` is a normal row in `folders`, not a virtual mailbox or
-    implicit property. Every active message has a corresponding row in
-    `folder_messages` for this folder.
--   The importer creates `ALL EMAIL` when setting up a repository and
-    backfills membership for all existing messages on the next run. This
-    is idempotent and does not require downloading messages again.
+-   `ALL EMAIL`, `SPAM` and `TRASH` are normal rows in `folders`. Every
+    active message has a row in `folder_messages` for exactly one of them.
+-   The importer creates these folders and re-files stored messages each
+    time it opens a repository, using the saved Gmail labels. This does not
+    download messages again. Back up an existing repository before first
+    running this version.
 -   Gmail labels are recorded in source-side tables. During the initial
-    import, labels are mapped to local folders; newly imported messages
-    on later runs are also placed in folders for labels that already have
-    a local-folder mapping. For messages already stored locally, later
-    Gmail label changes refresh the source-side label snapshot and
-    synchronise memberships in Gmail-label-mapped local folders. A mapped
-    folder membership is added or removed to reflect the message's current
-    Gmail labels. Memberships in local-only folders are left untouched,
-    and `ALL EMAIL` membership is always preserved.
--   Gmail deletions and label removals do not delete local files or
-    remove `ALL EMAIL` membership.
+    import, every label (including system labels such as `INBOX`, `UNREAD`
+    and `STARRED`) is mapped to a local folder. A label first seen on a
+    later run is mapped only if a local folder with the same name already
+    exists. Messages are placed in the folders mapped to their labels.
+    When History reports a change to a stored message, its mapped folder
+    memberships are added or removed to match its current labels.
+    Memberships in local-only folders are left untouched.
+-   Gmail deletions and label removals do not delete local files.
 -   Only explicit local deletion removes a message from the repository;
     its tombstone prevents re-import.
 -   The local repository is not synchronised back to Gmail.
 
-### Persisted folders and `ALL EMAIL`
+### `ALL EMAIL`, `SPAM` and `TRASH`
 
-The local folder model is deliberately ordinary and explicit:
+| Gmail labels | Local folder |
+|---|---|
+| `TRASH` (with or without `SPAM`) | `TRASH` |
+| `SPAM` without `TRASH` | `SPAM` |
+| Neither | `ALL EMAIL` |
 
--   `folders` stores `ALL EMAIL` alongside `INBOX` and other local
-    folders.
--   `folder_messages` stores the membership relationship between each
-    folder and each canonical message.
--   Every active message must belong to `ALL EMAIL`. It is not a virtual
-    IMAP mailbox, a special query, or an implicit property of the
-    `messages` table.
--   `INBOX` and other folders are subsets/references into the same
-    canonical messages and `.eml` files. Archiving or removing a message
-    from `INBOX` must not remove it from `ALL EMAIL`.
--   Gmail label changes update Gmail-source label metadata and synchronise
-    memberships in mapped local folders. Local-only folder memberships
-    are preserved.
--   Remote Gmail deletion does not remove local messages or their
-    `ALL EMAIL` membership.
+-   These three folders are mutually exclusive.
+-   A message in `SPAM` or `TRASH` is removed from `INBOX` and all other
+    Gmail-mapped folders. If it is restored in Gmail and the importer sees
+    the change, it returns to `ALL EMAIL` and its label folders.
+-   `INBOX` and other folders reference the same canonical messages and
+    `.eml` files. Archiving a message leaves it in `ALL EMAIL`.
+-   Local-only folder memberships are preserved in all cases.
+-   A mail client or IMAP server reading the database must not expect
+    `ALL EMAIL` to contain spam or trashed messages.
+-   Permanent deletion in Gmail, including its automatic clean-up of Spam
+    and Trash, does not remove the local copy.
 -   Explicit local deletion removes the message and all its folder
     memberships and records a tombstone keyed by the Gmail message ID.
 
-When an existing repository is opened, the importer ensures that
-`ALL EMAIL` exists and inserts any missing membership rows for messages
-already in the database. This is safe to repeat and does not re-fetch or
-re-download their message files.
-
 ### Sync behaviour and limitations
 
-The importer currently performs a full Gmail `messages.list` scan on
-every run. It is incremental in the sense that it imports only messages
-not already stored locally; it does **not** yet use the Gmail History
-API to retrieve only changes since a saved history checkpoint. A future
-History API implementation is a separate enhancement.
+**Full scan.** Used for the initial import, when no checkpoint is saved,
+when the saved checkpoint has expired, and to fetch existing Spam and Trash
+when `--include-spam-trash` is newly enabled. The importer:
 
-The repository is designed to retain locally stored messages
-independently of Gmail. Gmail is only the acquisition source; the
-importer does not push local changes to Gmail.
+1.  Records Gmail's current `historyId` as a baseline.
+2.  Lists all messages, including Spam and Trash only with the flag. New
+    messages are downloaded in `raw` format. Stored messages are fetched in
+    metadata format to refresh their labels, flags and folders.
+3.  Processes History changes since the baseline, then saves the new
+    checkpoint.
+
+Without the flag, a full scan does not list Spam or Trash. A stored message
+moved there during an expired-history gap therefore stays in its old
+folders until the importer sees it again.
+
+Running without the flag clears the record that Spam and Trash have been
+scanned, so turning it on again triggers another full scan.
+
+If any message fails during a full scan, no checkpoint is saved and the
+run ends with exit code `1`. Run it again to retry.
+
+**Incremental sync.** Used when a checkpoint is saved. The importer reads
+`history.list` and fetches only messages that were added or had labels
+added or removed. New messages in Spam or Trash are skipped unless the flag
+is set. Stored messages have their labels, flags and folders updated, with
+or without the flag. Deletion events are ignored, and locally deleted
+messages stay suppressed.
+
+The checkpoint is saved only after all changes have been processed. An
+error on one message stops the run without advancing the checkpoint, so
+the next run processes the same changes again.
+
+**Read and starred flags.** Gmail's state overwrites the local `is_read`
+and `is_starred` values whenever a message is refreshed. Messages stored by
+an earlier version of the script keep their old values until Gmail reports
+a change or a full scan reaches them. The `.eml` files do not record these
+flags; a mail client integration must read them from the database.
+
+**Starting again from scratch.** There is no command-line option to reset
+the checkpoint. Set `DB_LOCATION` to a new, empty directory, or rename the
+account's repository directory, then run the importer. The new repository
+does not carry over local-only folders or local deletion records.
+
+The importer does not push local changes to Gmail.
 
 ### Integrity checks and indexes
 
-Before an incremental sync, the importer verifies that every database
+Before syncing an existing repository, the importer verifies that every database
 message has a corresponding file with the recorded size and SHA-256
 digest; it also rejects missing, untracked, temporary and interrupted
-message files. It checks that `ALL EMAIL` exists and every active message
-has its membership row, and reconciles the stored shard file counts with
+message files. It checks that every active message is in exactly one of
+`ALL EMAIL`, `SPAM` or `TRASH`, and reconciles the stored shard file counts with
 the database. Supporting SQLite indexes include `messages(shard_id)`
 and `gmail_labels(local_folder_id)`; index creation is idempotent.
 
 ## 8. Current implementation status
 
 The attached importer source implements both Workspace service-account
-authentication and personal Gmail OAuth, persisted `ALL EMAIL` membership,
+authentication and personal Gmail OAuth, exclusive `ALL EMAIL`, `SPAM` and
+`TRASH` folders, optional Spam/Trash download,
 source-side Gmail label tracking, sharded RFC 2822 message storage,
 repository integrity checks, adaptive Gmail API pacing/retries, and
 disk-space safeguards.
 
-Normal imports perform a complete Gmail `messages.list` scan on every run.
-The importer does not use the Gmail History API and does not persist a
-history checkpoint. Existing messages are fetched in metadata format to
-refresh their Gmail label snapshot and synchronise mapped local folder
-memberships; raw message content is downloaded only for messages not
-already stored locally. Gmail-label-mapped folders are reconciled against
-the current labels, while memberships in local-only folders are preserved.
-The `ALL EMAIL` membership is never removed by label synchronisation.
+Normal imports use a full Gmail scan only for the initial import or when
+no usable checkpoint exists. Otherwise they use the Gmail History API, as
+described in "Sync behaviour and limitations" above.
 
 The source file contains a `delete_local_message()` function for use by a
 local mail-store integration. The importer command-line interface itself
-currently exposes only normal import and personal OAuth authorisation; it
+currently exposes normal import (optionally with Spam and Trash) and
+personal OAuth authorisation; it
 does not expose a local-delete command.
 
 This README describes the implementation visible in the accompanying
@@ -497,7 +540,7 @@ Install the dependencies into the exact Python environment used to run
 the importer:
 
 ``` bash
-python -m pip install --upgrade google-api-python-client google-auth google-auth-oauthlib
+python -m pip install --upgrade google-api-python-client google-auth google-auth-oauthlib requests
 ```
 
 If using a virtual environment, activate it first or use that
@@ -551,8 +594,8 @@ repeated quota rejections:
     `quotaExceeded`, and HTTP 429 responses, cause the importer to slow
     its subsequent requests. The interval can grow to five seconds
     between requests.
--   After sustained successful requests, the interval gradually recovers
-    toward its normal rate.
+-   After sustained successful requests, the interval gradually shortens,
+    to a minimum of 0.15 seconds.
 -   If the response includes an HTTP `Retry-After` header or Google's
     structured retry-delay information, that server-provided delay is
     used. Otherwise the importer uses exponential backoff with jitter,
@@ -562,7 +605,7 @@ repeated quota rejections:
     an authentication or permission problem) are not retried.
 -   The importer makes up to 9 attempts per request (the initial attempt
     plus 8 retries). This applies to Gmail profile, label-list,
-    message-list page and individual message retrieval requests.
+    message-list, history-list and individual message retrieval requests.
 -   Pressing Ctrl-C interrupts both normal request pacing and quota
     backoff waits. Gmail API HTTP operations and credential refreshes
     also have a 30-second network timeout, preventing a stalled
@@ -573,8 +616,9 @@ repeated quota rejections:
 If Google continues rejecting a request after all retries, the importer
 stops rather than marking hundreds of subsequent messages as failed. It
 exits with code `3`. Successfully imported messages remain in the
-repository. Wait before trying again; the next run scans Gmail again and
-skips messages already stored.
+repository. Wait before trying again; the next run resumes from the saved
+checkpoint, or repeats the full scan and skips downloading messages already
+stored.
 
 ### Insufficient disk space / disk full
 
@@ -611,8 +655,8 @@ integrity check, inspect it before proceeding.
 
 | Code | Meaning|
 |----------| ---------------------------------------------------------------------|
-| `0`| Scan completed without message failures|
-| `1`| Scan completed, but one or more individual messages failed|
+| `0`| Run completed without message failures|
+| `1`| Full scan completed, but one or more individual messages failed|
 | `2`| Configuration, authentication, repository or non-retryable API error|
 | `3`| Gmail quota/transient API errors persisted after retries; rerun later|
 | `4`| Insufficient disk space or filesystem full; free space and rerun|

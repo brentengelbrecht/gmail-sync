@@ -6,15 +6,18 @@ The local repository is authoritative. Gmail is only an import source.
 
 Repository ownership model:
 - Every active message has a canonical record in the messages table.
-- ALL EMAIL is a normal persisted folder in folders, with a folder_messages
-  relationship to every active message.
+- Every active message is in exactly one of the ALL EMAIL, SPAM or TRASH
+  folders, according to its Gmail labels (TRASH wins over SPAM). Messages in
+  SPAM or TRASH are in no other Gmail-mapped folder.
+- Spam and Trash are only downloaded with --include-spam-trash.
 - Every message is stored exactly once, as raw RFC 2822 bytes returned
   by Gmail's API.
 - Local folders and Gmail labels are organisational references to
   canonical message records, never separate physical message copies.
 - Archiving removes INBOX membership, not ALL EMAIL membership.
+- Moving to Spam or Trash moves a local message out of ALL EMAIL.
 - Gmail label changes update memberships in local folders mapped to Gmail
-  labels. They never remove ALL EMAIL membership.
+  labels. Only the SPAM and TRASH labels move a message out of ALL EMAIL.
 - Gmail deletions never delete local data.
 - Only explicit local deletion removes a message and all its folder memberships.
 - Locally deleted Gmail messages are suppressed by a tombstone.
@@ -61,6 +64,9 @@ from googleapiclient.errors import HttpError
 APP_NAME = "Gmail Local Repository Importer"
 SCHEMA_VERSION = 3
 ALL_EMAIL_FOLDER_NAME = "ALL EMAIL"
+# These match Gmail's system label IDs and names. TRASH takes priority.
+TRASH_FOLDER_NAME = "TRASH"
+SPAM_FOLDER_NAME = "SPAM"
 MAX_FILES_PER_SHARD = 500
 DEFAULT_DB_LOCATION = "./data"
 REPOSITORY_MARKER = "repository.json"
@@ -382,8 +388,10 @@ Import behaviour:
     expired-history recovery.
   - Existing local messages are checked using metadata; raw message content
     is downloaded only for newly imported messages.
-  - Every active message has a relationship to the normal persisted
-    ALL EMAIL folder.
+  - Every active message is in exactly one of ALL EMAIL, SPAM or TRASH.
+  - Spam and Trash are not downloaded unless --include-spam-trash is given.
+    Already-downloaded messages move between the three folders either way.
+    The first run with the flag does a full scan to fetch existing mail.
   - Gmail deletions never delete local messages or remove their ALL EMAIL
     membership.
   - Gmail label changes synchronise memberships in mapped local folders.
@@ -395,6 +403,10 @@ Import behaviour:
     parser.add_argument(
         "--authorise", action="store_true",
         help="authorise a personal Gmail account (run on a computer with a browser)",
+    )
+    parser.add_argument(
+        "--include-spam-trash", action="store_true",
+        help="also download Gmail Spam and Trash into the SPAM and TRASH folders",
     )
     parser.add_argument("--account", help="personal Gmail address to authorise")
     parser.add_argument(
@@ -670,42 +682,80 @@ def ensure_indexes(connection: sqlite3.Connection) -> None:
             connection.execute(statement)
 
 
-def ensure_all_email_folder(connection: sqlite3.Connection) -> int:
-    """Create the ordinary ALL EMAIL folder and ensure it contains every message.
+def place_message(connection: sqlite3.Connection, message_id: int) -> None:
+    """Put a message in exactly one of ALL EMAIL, SPAM or TRASH.
 
-    This is deliberately persisted through the same folders/folder_messages
-    tables used by every other mailbox. The IMAP server therefore needs no
-    special knowledge of the canonical messages table.
+    The stored Gmail label snapshot decides which. Spam and trashed messages
+    are also removed from every other Gmail-mapped folder. Local-only folders
+    are left alone. Call inside a transaction.
+    """
+    labels = {
+        row["label_id"] for row in connection.execute(
+            "SELECT label_id FROM gmail_message_labels WHERE message_id = ?",
+            (message_id,),
+        )
+    }
+    if TRASH_FOLDER_NAME in labels:
+        home = TRASH_FOLDER_NAME
+    elif SPAM_FOLDER_NAME in labels:
+        home = SPAM_FOLDER_NAME
+    else:
+        home = ALL_EMAIL_FOLDER_NAME
+
+    connection.execute(
+        """DELETE FROM folder_messages
+           WHERE message_id = ? AND folder_id IN (
+               SELECT folder_id FROM folders
+               WHERE name IN (?, ?, ?) AND name != ?
+           )""",
+        (message_id, ALL_EMAIL_FOLDER_NAME, SPAM_FOLDER_NAME,
+         TRASH_FOLDER_NAME, home),
+    )
+    if home != ALL_EMAIL_FOLDER_NAME:
+        connection.execute(
+            """DELETE FROM folder_messages
+               WHERE message_id = ? AND folder_id IN (
+                   SELECT l.local_folder_id FROM gmail_labels l
+                   JOIN folders f ON f.folder_id = l.local_folder_id
+                   WHERE f.name != ?
+               )""",
+            (message_id, home),
+        )
+    connection.execute(
+        """INSERT OR IGNORE INTO folder_messages(
+               folder_id, message_id, gmail_uid, first_seen_at
+           )
+           SELECT folder_id, ?, NULL, ? FROM folders WHERE name = ?""",
+        (message_id, datetime.now(timezone.utc).isoformat(), home),
+    )
+
+
+def ensure_all_email_folder(connection: sqlite3.Connection) -> int:
+    """Create ALL EMAIL, SPAM and TRASH and file every message in one of them.
+
+    Also repairs existing repositories, where spam and trashed messages were
+    still members of ALL EMAIL.
     """
     now = datetime.now(timezone.utc).isoformat()
     with transaction(connection):
-        connection.execute(
-            """
-            INSERT INTO folders(name, uidvalidity, last_seen_at)
-            VALUES (?, NULL, ?)
-            ON CONFLICT(name) DO UPDATE SET last_seen_at = excluded.last_seen_at
-            """,
-            (ALL_EMAIL_FOLDER_NAME, now),
-        )
+        for name in (ALL_EMAIL_FOLDER_NAME, SPAM_FOLDER_NAME, TRASH_FOLDER_NAME):
+            connection.execute(
+                """
+                INSERT INTO folders(name, uidvalidity, last_seen_at)
+                VALUES (?, NULL, ?)
+                ON CONFLICT(name) DO UPDATE SET last_seen_at = excluded.last_seen_at
+                """,
+                (name, now),
+            )
         row = connection.execute(
             "SELECT folder_id FROM folders WHERE name = ?",
             (ALL_EMAIL_FOLDER_NAME,),
         ).fetchone()
-        folder_id = int(row["folder_id"])
-
-        # Backfill existing repositories and repair any missing ALL EMAIL
-        # relationships without disturbing other folder memberships.
-        connection.execute(
-            """
-            INSERT OR IGNORE INTO folder_messages(
-                folder_id, message_id, gmail_uid, first_seen_at
-            )
-            SELECT ?, message_id, NULL, imported_at
-            FROM messages
-            """,
-            (folder_id,),
-        )
-    return folder_id
+        for message in connection.execute(
+            "SELECT message_id FROM messages"
+        ).fetchall():
+            place_message(connection, int(message["message_id"]))
+    return int(row["folder_id"])
 
 
 def migrate_schema(connection: sqlite3.Connection, repository_path: Path,
@@ -1050,14 +1100,14 @@ def get_gmail_history_id(service) -> str:
     return str(history_id)
 
 
-def list_gmail_message_ids(service):
-    """Yield every message in Gmail's All Mail collection, excluding Spam/Trash."""
+def list_gmail_message_ids(service, include_spam_trash: bool = False):
+    """Yield All Mail message IDs, plus Spam/Trash if requested."""
     page_token = None
     while True:
         kwargs = {
             "userId": "me",
             "maxResults": API_PAGE_SIZE,
-            "includeSpamTrash": False,
+            "includeSpamTrash": include_spam_trash,
         }
         if page_token:
             kwargs["pageToken"] = page_token
@@ -1227,6 +1277,12 @@ def refresh_source_labels(connection: sqlite3.Connection, message_id: int,
                 (message_id, label_id, previous.get(label_id, now), now),
             )
 
+    # Gmail has no "seen" flag: unread mail carries the UNREAD label.
+    connection.execute(
+        "UPDATE messages SET is_read = ?, is_starred = ? WHERE message_id = ?",
+        (int("UNREAD" not in label_ids), int("STARRED" in label_ids), message_id),
+    )
+
 
 def sync_gmail_label_folder_memberships(
     connection: sqlite3.Connection,
@@ -1239,7 +1295,7 @@ def sync_gmail_label_folder_memberships(
     """Synchronise mapped local folder memberships with current Gmail labels.
 
     Only folders mapped to Gmail labels are managed here. Local-only folders
-    are left untouched. ALL EMAIL is explicitly protected and always retained.
+    are left untouched. place_message() then picks ALL EMAIL, SPAM or TRASH.
     """
     desired_folder_ids = {
         label_mapping[label_id]
@@ -1283,15 +1339,7 @@ def sync_gmail_label_folder_memberships(
                 (folder_id, message_id),
             )
 
-    # Repair missing ALL EMAIL membership without disturbing other folders.
-    connection.execute(
-        """
-        INSERT OR IGNORE INTO folder_messages(
-            folder_id, message_id, gmail_uid, first_seen_at
-        ) VALUES (?, ?, NULL, ?)
-        """,
-        (all_email_folder_id, message_id, now),
-    )
+    place_message(connection, message_id)
 
 
 def import_one_message(connection: sqlite3.Connection, repository_path: Path,
@@ -1311,11 +1359,15 @@ def import_one_message(connection: sqlite3.Connection, repository_path: Path,
     label_ids = list(dict.fromkeys(message.get("label_ids", [])))
 
     if existing:
-        # Update only the source-side Gmail label snapshot. Do not change local
-        # folder memberships or local read/starred state on incremental sync.
+        # Seen again by a full scan: refresh labels and folders, since it may
+        # have moved into or out of Spam/Trash.
         with transaction(connection):
             refresh_source_labels(
                 connection, int(existing["message_id"]), label_ids, now
+            )
+            sync_gmail_label_folder_memberships(
+                connection, int(existing["message_id"]), label_ids,
+                label_mapping, all_email_folder_id, now,
             )
         return False
 
@@ -1363,30 +1415,11 @@ def import_one_message(connection: sqlite3.Connection, repository_path: Path,
                     connection, message_id, label_ids, now
                 )
 
-                # ALL EMAIL is an ordinary persisted folder. Every new
-                # canonical message is linked to it in the same transaction.
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO folder_messages(
-                        folder_id, message_id, gmail_uid, first_seen_at
-                    ) VALUES (?, ?, NULL, ?)
-                    """,
-                    (all_email_folder_id, message_id, now),
+                # File it under its label folders, or only SPAM/TRASH.
+                sync_gmail_label_folder_memberships(
+                    connection, message_id, label_ids, label_mapping,
+                    all_email_folder_id, now,
                 )
-
-                # For both initial and incremental imports, a newly imported
-                # message is placed in the local folders mapped to its labels.
-                for label_id in label_ids:
-                    folder_id = label_mapping.get(label_id)
-                    if folder_id is not None:
-                        connection.execute(
-                            """
-                            INSERT OR IGNORE INTO folder_messages(
-                                folder_id, message_id, gmail_uid, first_seen_at
-                            ) VALUES (?, ?, NULL, ?)
-                            """,
-                            (folder_id, message_id, now),
-                        )
 
                 connection.execute(
                     """
@@ -1444,7 +1477,8 @@ def get_saved_history_checkpoint(connection: sqlite3.Connection,
 def process_changed_message(connection: sqlite3.Connection, service,
                              repository_path: Path, gm_id: str,
                              label_mapping: dict[str, Optional[int]], mode: str,
-                             all_email_folder_id: int) -> bool:
+                             all_email_folder_id: int,
+                             include_spam_trash: bool = False) -> bool:
     """Refresh a changed message and synchronise its Gmail-mapped folders."""
     if connection.execute(
         "SELECT 1 FROM deleted_messages WHERE gm_id = ?", (gm_id,)
@@ -1466,8 +1500,8 @@ def process_changed_message(connection: sqlite3.Connection, service,
     labels = set(metadata.get("label_ids", []))
 
     if existing:
-        # Keep the canonical local message regardless of remote Spam/Trash
-        # placement. Refresh its source labels and synchronise its Gmail-mapped
+        # Keep the canonical local message; move it to or from Spam/Trash.
+        # Refresh its source labels and synchronise its Gmail-mapped
         # local folder memberships.
         now = datetime.now(timezone.utc).isoformat()
         message_id = int(existing["message_id"])
@@ -1490,7 +1524,7 @@ def process_changed_message(connection: sqlite3.Connection, service,
             )
         return False
 
-    if "SPAM" in labels or "TRASH" in labels:
+    if not include_spam_trash and ("SPAM" in labels or "TRASH" in labels):
         # Match the initial All Mail scan for messages not already local.
         return False
 
@@ -1516,7 +1550,8 @@ def process_changed_message(connection: sqlite3.Connection, service,
 def process_history(connection: sqlite3.Connection, service,
                      repository_path: Path, start_history_id: str,
                      label_mapping: dict[str, Optional[int]], mode: str,
-                     all_email_folder_id: int) -> tuple[str, int]:
+                     all_email_folder_id: int,
+                     include_spam_trash: bool = False) -> tuple[str, int]:
     """Apply all history changes since start_history_id, then return checkpoint."""
     changed_ids: dict[str, None] = {}
     ignored_deletions = 0
@@ -1558,7 +1593,7 @@ def process_history(connection: sqlite3.Connection, service,
         check_disk_space(repository_path)
         if process_changed_message(
             connection, service, repository_path, gm_id, label_mapping,
-            mode, all_email_folder_id,
+            mode, all_email_folder_id, include_spam_trash,
         ):
             imported += 1
         if index % 10 == 0:
@@ -1614,7 +1649,8 @@ def process_scanned_message(connection: sqlite3.Connection, service,
 
 def full_all_mail_scan(connection: sqlite3.Connection, service,
                        repository_path: Path, label_mapping: dict,
-                       mode: str, all_email_folder_id: int) -> tuple[int, int]:
+                       mode: str, all_email_folder_id: int,
+                       include_spam_trash: bool = False) -> tuple[int, int]:
     """Full paginated All Mail scan used only for first sync or recovery."""
     total_imported = 0
     total_failed = 0
@@ -1622,7 +1658,7 @@ def full_all_mail_scan(connection: sqlite3.Connection, service,
     progress_line = ""
     try:
         check_disk_space(repository_path)
-        for gm_id in list_gmail_message_ids(service):
+        for gm_id in list_gmail_message_ids(service, include_spam_trash):
             check_disk_space(repository_path)
             total_seen += 1
             try:
@@ -1668,7 +1704,7 @@ def full_all_mail_scan(connection: sqlite3.Connection, service,
 
 def sync_gmail(connection: sqlite3.Connection, service,
                repository_path: Path, mode: str, labels: list[dict],
-               mailbox: str) -> tuple[int, int]:
+               mailbox: str, include_spam_trash: bool = False) -> tuple[int, int]:
     label_mapping = register_gmail_labels(connection, labels, mode)
     all_email_row = connection.execute(
         "SELECT folder_id FROM folders WHERE name = ?",
@@ -1686,6 +1722,20 @@ def sync_gmail(connection: sqlite3.Connection, service,
     total_imported = 0
     total_failed = 0
 
+    # History only reports changes, so enabling the flag needs one full scan.
+    # Running without it clears the marker, as spam/trash is then skipped.
+    backfilled = connection.execute(
+        "SELECT 1 FROM repository_info WHERE key = 'spam_trash_scanned'"
+    ).fetchone()
+    if not include_spam_trash:
+        with transaction(connection):
+            connection.execute(
+                "DELETE FROM repository_info WHERE key = 'spam_trash_scanned'"
+            )
+    elif not backfilled and not full_scan_required:
+        full_scan_required = True
+        recovery_reason = "spam/trash backfill"
+
     # Initial sync and expired-history recovery both establish a fresh starting
     # point BEFORE the full scan, then replay everything that changed meanwhile.
     while True:
@@ -1697,7 +1747,7 @@ def sync_gmail(connection: sqlite3.Connection, service,
             )
             imported, failed = full_all_mail_scan(
                 connection, service, repository_path, label_mapping,
-                mode, all_email_folder_id,
+                mode, all_email_folder_id, include_spam_trash,
             )
             total_imported += imported
             total_failed += failed
@@ -1713,7 +1763,7 @@ def sync_gmail(connection: sqlite3.Connection, service,
         try:
             latest_history_id, history_imported = process_history(
                 connection, service, repository_path, start_history_id,
-                label_mapping, mode, all_email_folder_id,
+                label_mapping, mode, all_email_folder_id, include_spam_trash,
             )
             total_imported += history_imported
         except HttpError as exc:
@@ -1745,6 +1795,12 @@ def sync_gmail(connection: sqlite3.Connection, service,
 
         save_history_checkpoint(connection, mailbox, latest_history_id)
         logging.info("Saved Gmail history checkpoint %s.", latest_history_id)
+        if include_spam_trash:
+            with transaction(connection):
+                connection.execute(
+                    "INSERT OR REPLACE INTO repository_info(key, value) "
+                    "VALUES ('spam_trash_scanned', '1')"
+                )
         break
 
     return total_imported, total_failed
@@ -1848,20 +1904,25 @@ def verify_repository_files(connection: sqlite3.Connection,
     if all_email_row is None:
         raise RuntimeError("Repository integrity check failed: ALL EMAIL folder is missing.")
 
-    missing_all_email = connection.execute(
+    misfiled = connection.execute(
         """
-        SELECT COUNT(*) AS missing_count
-        FROM messages m
-        LEFT JOIN folder_messages fm
-          ON fm.message_id = m.message_id AND fm.folder_id = ?
-        WHERE fm.message_id IS NULL
+        SELECT COUNT(*) AS bad_count FROM (
+            SELECT m.message_id
+            FROM messages m
+            LEFT JOIN folder_messages fm ON fm.message_id = m.message_id
+            LEFT JOIN folders f
+              ON f.folder_id = fm.folder_id AND f.name IN (?, ?, ?)
+            GROUP BY m.message_id
+            HAVING COUNT(f.folder_id) != 1
+        )
         """,
-        (int(all_email_row["folder_id"]),),
-    ).fetchone()["missing_count"]
-    if int(missing_all_email):
+        (ALL_EMAIL_FOLDER_NAME, SPAM_FOLDER_NAME, TRASH_FOLDER_NAME),
+    ).fetchone()["bad_count"]
+    if int(misfiled):
         raise RuntimeError(
             "Repository integrity check failed: "
-            f"{int(missing_all_email):,} message(s) are missing ALL EMAIL membership."
+            f"{int(misfiled):,} message(s) are not in exactly one of "
+            "ALL EMAIL, SPAM or TRASH."
         )
 
     missing = []
@@ -1985,7 +2046,8 @@ def main() -> int:
 
         check_disk_space(repository_path)
         total_imported, total_failed = sync_gmail(
-            connection, service, repository_path, mode, labels, config["mailbox"]
+            connection, service, repository_path, mode, labels, config["mailbox"],
+            args.include_spam_trash,
         )
 
         logging.info(
