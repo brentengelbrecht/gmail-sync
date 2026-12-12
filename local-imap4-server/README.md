@@ -223,6 +223,8 @@ settings inline; the tables below summarise them.
 | | `max_connections` | `100` | Most simultaneous connections (0 to 100000; 0 = no limit). Extra connections receive `* BYE Too many connections`. |
 | | `metadata_cache` | `false` | Keep ENVELOPE, BODYSTRUCTURE, header blocks and search text in `state_dir` so big folders open fast. See [Metadata cache](#metadata-cache-optional). |
 | | `state_dir` | `state` | Folder for the cache files; relative paths are resolved against the `.ini`. Must not be inside a repository. |
+| | `search_language` | `en` | Rules for comparing and sorting text in `SEARCH` and `SORT`. Only `en` exists for now. |
+| | `binary_max_bytes` | `67108864` | Largest message part `BINARY[n]` will decode; bigger ones get `NO [TOOBIG]`. |
 | `[tls]` | `cert` | empty | PEM certificate. Setting it enables implicit TLS. Empty means no TLS. |
 | | `key` | empty | PEM private key; may be empty if the key is included in the certificate file. |
 | | `port` | empty | Dedicated TLS port, e.g. `1993`. Requires `cert`. If empty, TLS (when enabled) uses `[server] port`. |
@@ -246,6 +248,7 @@ Add one `[account:LOGIN]` section per repository.
 | `path` | required | Repository directory containing `repository.json`, `repository.db` and `messages/`. |
 | `uidvalidity` | `auto` | Derive from `created_at` in `repository.json`, or set a fixed integer from 1 to 4294967295. |
 | `hide_folders` | empty | Case-sensitive shell-style folder patterns (`*`, `?`, `[seq]`), separated by commas or newlines. Example: `CATEGORY_*, CHAT`. |
+| `special_use_all`, `special_use_archive`, `special_use_drafts`, `special_use_flagged`, `special_use_junk`, `special_use_sent`, `special_use_trash`, `special_use_important` | empty | The folder that has this role (RFC 6154), by its exact decoded name. Replaces the built-in guess for that role. See [Folder roles](#folder-roles-special-use). |
 
 Example with one Gmail API repository and one generic IMAP repository:
 
@@ -541,12 +544,15 @@ Additional details:
 - In generic IMAP repositories, folders are the IMAP folders copied by the
   importer (for example `INBOX`, `Sent` or `Spam`), shown using their decoded
   names.
-- Folder names use `/` as the hierarchy delimiter. Non-ASCII names are encoded
-  as IMAP modified UTF-7 for clients.
-- Parent folders are not automatically created for names containing `/`. For
-  example, a label named `Projects/Travel` does not cause a synthetic `Projects`
-  folder to be added. Some clients may therefore display such folder trees
-  imperfectly.
+- **Hierarchy.** The server reports the repository's hierarchy delimiter: the one
+  the IMAP importer stored for the folders (usually `/`, `.` on some servers), or
+  `/` for Gmail labels, when none is stored, or when the stored ones disagree (a
+  warning is logged). `LIST` marks every folder `\HasChildren` or `\HasNoChildren`,
+  and lists a parent that exists only as part of longer names (`Projects`, when
+  only `Projects/Travel` exists) as `\Noselect \HasChildren`; such a parent cannot
+  be selected. `%` matches within one level and `*` across levels (RFC 3501), and
+  `LIST "Projects/" "%"` lists the children. Parents of hidden folders are not
+  listed. Non-ASCII names are encoded as IMAP modified UTF-7 for clients.
 - Folder contents are read from the database whenever a client selects the
   folder. Mail imported while a client is connected appears after it
   re-selects the folder or reconnects.
@@ -564,13 +570,64 @@ Additional details:
 
 The server supports:
 
-`CAPABILITY`, `NOOP`, `LOGOUT`, `LOGIN`, `LIST`, `LSUB`, `SUBSCRIBE`,
-`UNSUBSCRIBE`, `STATUS`, `SELECT`, `EXAMINE`, `CLOSE`, `UNSELECT`, `CHECK`,
-`FETCH`, `SEARCH`, `UID FETCH` and `UID SEARCH`.
+`CAPABILITY`, `NOOP`, `LOGOUT`, `LOGIN`, `NAMESPACE`, `ID`, `LIST`, `LSUB`,
+`SUBSCRIBE`, `UNSUBSCRIBE`, `STATUS`, `SELECT`, `EXAMINE`, `CLOSE`, `UNSELECT`,
+`CHECK`, `FETCH`, `SEARCH`, `SORT`, `UID FETCH`, `UID SEARCH` and `UID SORT`.
 
-`SELECT` and `EXAMINE` both open folders read-only. `SUBSCRIBE` and
+`SELECT` and `EXAMINE` both open folders read-only; they report
+`[UNSEEN n]` (the first unseen message) when there is one. `SUBSCRIBE` and
 `UNSUBSCRIBE` are accepted but have no effect; there is no stored subscription
 list. `LSUB` simply returns the same folder listing as `LIST`.
+
+#### Capabilities
+
+Every client sees `IMAP4rev1 UNSELECT LITERAL+ NAMESPACE ID CHILDREN ESEARCH
+SORT WITHIN STATUS=SIZE BINARY LIST-EXTENDED LIST-STATUS`. After login the list
+also contains `SPECIAL-USE` if the account has folders with roles, and
+`X-GM-EXT-1` for a Gmail repository that has the Gmail ids and label tables. The
+list is sent in the greeting, in reply to `CAPABILITY`, and in the reply to
+`LOGIN`.
+
+#### Folder roles (special-use)
+
+Clients such as Thunderbird use RFC 6154 roles (`\Sent`, `\Trash`, `\Junk`,
+`\Drafts`, `\Archive`, `\All`, `\Flagged`, `\Important`) to find the standard
+folders. The roles appear as attributes in `LIST`. The server picks a folder for
+a role by name, matching exactly but ignoring case:
+
+| Role | Gmail repositories | Generic IMAP repositories (Yahoo, Outlook, Dovecot, ...) |
+|---|---|---|
+| `\Sent` | `[Gmail]/Sent Mail`, `SENT` | `Sent`, `Sent Items`, `Sent Messages` |
+| `\Drafts` | `[Gmail]/Drafts`, `DRAFT` | `Drafts`, `Draft` |
+| `\Trash` | `[Gmail]/Trash`, `TRASH` | `Trash`, `Deleted`, `Deleted Items`, `Deleted Messages` |
+| `\Junk` | `[Gmail]/Spam`, `SPAM` | `Junk`, `Junk Email`, `Spam`, `Bulk`, `Bulk Mail` |
+| `\Flagged` | `[Gmail]/Starred`, `STARRED` | |
+| `\Important` | `[Gmail]/Important`, `IMPORTANT` | |
+| `\All` | `[Gmail]/All Mail` | |
+| `\Archive` | | `Archive` |
+
+A role goes to at most one folder (the first match in name order). Set
+`special_use_sent = Name` (and so on) in the account section to choose the folder
+yourself; that replaces the guess for that role and never falls back to it.
+`--check-config` warns about a name that matches no folder. A folder hidden with
+`hide_folders` takes its role with it.
+
+#### Listing folders: LIST-EXTENDED and LIST-STATUS
+
+Beyond plain `LIST reference pattern`, the server accepts:
+
+- several patterns: `LIST "" ("INBOX" "Archive/*")`;
+- the selection option `SPECIAL-USE`: `LIST (SPECIAL-USE) "" "*"` lists only the
+  folders that have a role;
+- return options `CHILDREN` and `SPECIAL-USE` (always given) and
+  `STATUS (items)`: `LIST "" "*" RETURN (STATUS (MESSAGES UNSEEN))` sends a
+  `STATUS` line after each folder, which saves a mail client one `STATUS` command
+  per folder.
+
+Other selection and return options (`SUBSCRIBED`, `REMOTE`, `RECURSIVEMATCH`,
+`MYRIGHTS`, ...) get `BAD` rather than being ignored. `STATUS` items are
+`MESSAGES`, `UIDNEXT`, `UIDVALIDITY`, `UNSEEN`, `RECENT` (always 0) and `SIZE`
+(total size of the folder's messages).
 
 ### FETCH data
 
@@ -584,6 +641,44 @@ and `BODY[...]` / `BODY.PEEK[...]` sections, including:
 - Numbered parts such as `1.2`
 - Partial ranges such as `<0.2048>`
 - The `ALL`, `FAST` and `FULL` macros
+- `BINARY[n]`, `BINARY.PEEK[n]` and `BINARY.SIZE[n]` ([see below](#binary-decoded-parts))
+- `X-GM-MSGID`, `X-GM-THRID` and `X-GM-LABELS` on Gmail repositories
+  ([see below](#gmail-extensions))
+
+`FLAGS` are `\Seen` (read) and `\Flagged` (starred) for every repository. For
+generic IMAP repositories `\Answered` and `\Draft` are added from the flags the
+importer recorded when it imported the message (it does not update them later;
+`\Deleted`, `\Recent` and keywords are not shown).
+
+#### BINARY (decoded parts)
+
+`FETCH 1 (BINARY.PEEK[2])` returns part 2 with its Content-Transfer-Encoding
+removed (base64 and quoted-printable are decoded; `7bit`, `8bit` and `binary` are
+returned as they are), as a `~{n}` literal. `BINARY.SIZE[2]` gives the decoded size
+without sending it, and a range such as `<0.1000>` applies to the decoded bytes. A
+multipart, an attached message and `BINARY[]` (the whole message) are returned
+undecoded, as `BODY[...]` would; an unknown encoding gets `NO [UNKNOWN-CTE]`; a
+part larger than `binary_max_bytes` gets `NO [TOOBIG]`; a part that does not exist
+gives an empty result. Only part numbers are allowed (`BINARY[1.HEADER]` is `BAD`).
+A web client can use this to show attachments without decoding them itself.
+
+#### Gmail extensions
+
+For a Gmail repository whose database has the Gmail ids, thread ids and label
+tables (the Gmail API importer's layout), `X-GM-EXT-1` is advertised after login and
+these items work. Other repositories answer `BAD` and do not advertise it.
+
+- `X-GM-MSGID` and `X-GM-THRID`: the message id and thread id as decimal numbers
+  (the hexadecimal ids the importer stores, converted), in `FETCH` and as `SEARCH`
+  keys: `SEARCH X-GM-THRID 1823647182736`.
+- `X-GM-LABELS` (`FETCH` only): the message's labels, system labels as `\Inbox`,
+  `\Sent`, `\Draft`, `\Trash`, `\Spam`, `\Starred`, `\Important` and your own
+  labels by name (quoted, in IMAP modified UTF-7), ordered by label name. `UNREAD`
+  and the `CATEGORY_*` labels are left out.
+- `X-GM-RAW` (Gmail's own search syntax) is not supported and answers `BAD`.
+
+The server does not implement `THREAD`; `X-GM-THRID` gives the conversation of a
+message on Gmail repositories.
 
 #### How parts are cut and numbered
 
@@ -612,10 +707,49 @@ Supported search keys include:
 `UNFLAGGED`, `DELETED` / `UNDELETED`, `DRAFT` / `UNDRAFT`, `FROM`, `TO`,
 `CC`, `BCC`, `SUBJECT`, `HEADER`, `BODY`, `TEXT`, `SINCE`, `BEFORE`, `ON`,
 `LARGER`, `SMALLER`, `UID`, message-number sets, `NOT`, `OR` and parenthesised
-groups.
+groups, plus:
+
+- `SENTBEFORE`, `SENTON`, `SENTSINCE`: the day in the message's `Date` header as
+  it is written there, ignoring the time and the time zone. A message with no
+  `Date`, or one that cannot be read, never matches any of the three (not even
+  `SENTBEFORE`).
+- `OLDER n` and `YOUNGER n` (RFC 5032 `WITHIN`): the message's internal date is at
+  least / at most `n` seconds ago.
+- `KEYWORD x` and `UNKEYWORD x`: no keywords are stored, so the first matches
+  nothing and the second everything.
+- `X-GM-MSGID n` and `X-GM-THRID n` on Gmail repositories.
+- `CHARSET name` in front of the keys: the text of the search is read in that
+  charset (`UTF-8`, `US-ASCII`, `ISO-8859-1` and every other text charset Python
+  knows; an unknown one gets `NO [BADCHARSET (UTF-8 US-ASCII ISO-8859-1)]`). Text
+  that is not valid in the charset gets `BAD`. Without `CHARSET` the text is UTF-8.
 
 Header searches match decoded (MIME-decoded) text. `BODY` and `TEXT` search
-decoded text parts. Date searches use the internal date.
+decoded text parts. `SINCE`, `BEFORE` and `ON` use the internal date.
+
+Text is compared with English rules (`search_language = en`): case is ignored the
+way Unicode does it (`straße` matches `STRASSE`) and composed and decomposed
+accents are the same, but `cafe` does not match `café`.
+
+#### ESEARCH: counting and ranges
+
+`SEARCH RETURN (MIN MAX COUNT ALL) criteria` (also as `UID SEARCH`) returns one
+`* ESEARCH (TAG "t5") MIN 1 MAX 90 COUNT 12 ALL 1:5,90` line instead of the whole
+list, so a client can show "12 results" without receiving them. `RETURN ()` means
+`ALL`, a search with no match has no `MIN`/`MAX`/`ALL` (and `COUNT 0` if
+requested), and `SAVE` gets `BAD`. A plain `SEARCH` is unchanged.
+
+#### SORT
+
+`SORT (criteria) charset search-criteria` and `UID SORT` return the matching
+messages in the order asked for, as `* SORT 3 1 2`. The criteria are `ARRIVAL`
+(internal date), `DATE` (the `Date` header; the internal date when it is missing or
+unreadable), `SIZE`, `FROM`, `TO` and `CC` (the mailbox name, the part before the
+`@`, of the first address; a message with none sorts first), and `SUBJECT` (the
+subject without `Re:`, `Fwd:`, `[tags]` and `(fwd)`, per RFC 5256). `REVERSE` in
+front of a criterion reverses just that one. Ties go to the next criterion and
+finally to the message's position in the folder, which `REVERSE` does not change.
+Text is compared with the same English rules as `SEARCH`. `DISPLAYFROM` and
+`DISPLAYTO` are not supported (`BAD`). The charset is required, as in the RFC.
 
 Searches that need to inspect message content process messages in short time
 slices, allowing other client connections to run between slices. If a client
@@ -627,9 +761,11 @@ The server refuses commands that would change mail or folders, returning
 `NO [READ-ONLY]`. These include `STORE`, `COPY`, `EXPUNGE`, `APPEND`, `CREATE`,
 `DELETE`, `RENAME` and their `UID` forms.
 
-Not implemented: `STARTTLS`, `AUTHENTICATE`, `IDLE`, `NAMESPACE`,
-`SORT` / `THREAD`, `ENABLE`, `UIDPLUS`, `SENTSINCE`-style date searches and
-mailbox special-use attributes. The server advertises only `IMAP4rev1`.
+Not implemented: `STARTTLS`, `AUTHENTICATE`, `IDLE`, `THREAD` (deliberately: this
+server does not group messages into conversations; Gmail repositories have
+`X-GM-THRID`), `ENABLE`, `UIDPLUS`, `CONDSTORE`/`QRESYNC`, `DISPLAYFROM`/`DISPLAYTO`
+sorting, `SEARCHRES` (`RETURN (SAVE)`), `X-GM-RAW`, and live updates to a folder that
+is already open (re-select it to see new mail).
 
 ## Security recommendations
 
@@ -774,6 +910,10 @@ It lives in one small SQLite file per account in `state_dir` (`state/` beside th
 - **It is disposable.** Delete `state_dir` whenever you like; it is rebuilt as
   messages are used. The server also starts empty if the cache was written by a
   different cache format or Python version.
+- **Format changes.** The cache stores a format number. When a new version of the
+  server changes what it stores (the SORT and `SENT*` support did), the first start
+  empties the old cache; it then refills as messages are used, or run
+  `--build-cache` once.
 - **Filling it.** It fills as messages are used: the first pass over a folder is
   about 1.5 times slower than without the cache, later passes are much faster, also
   after a restart. To pay that cost up front, run

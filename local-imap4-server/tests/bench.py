@@ -246,6 +246,9 @@ def scenario(label, server_py, repo, tmp, opts, results, runs=1):
             row["FETCH HEADER.FIELDS"] = timed(c, "UID FETCH 1:* (BODY.PEEK[HEADER.FIELDS (From Subject Date)])")
             row["SEARCH FROM"] = timed(c, "SEARCH FROM sender42")
             row["SEARCH SUBJECT"] = timed(c, "SEARCH SUBJECT invoice")
+            row["SEARCH SENTSINCE"] = timed(c, "SEARCH SENTSINCE 1-Jan-2020")
+            row["SORT (FROM SUBJECT)"] = timed(c, "SORT (FROM SUBJECT) UTF-8 ALL")
+            row["SORT (REVERSE DATE)"] = timed(c, "SORT (REVERSE DATE) UTF-8 ALL")
             row["SEARCH BODY"], row["(NOOP wait) "] = worst_noop(srv, c, "SEARCH BODY zebra")
             results[name] = row
             c.close()

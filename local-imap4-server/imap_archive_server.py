@@ -50,7 +50,10 @@ if python_too_old():
 import argparse
 import asyncio
 import base64
+import binascii
 import bisect
+import calendar
+import codecs
 import configparser
 import email
 import fnmatch
@@ -67,17 +70,19 @@ import sqlite3
 import shutil
 import socket
 import ssl
+import quopri
 import threading
 import time
+import unicodedata
 import zlib
 import urllib.parse
 from collections import Counter, OrderedDict, deque, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.header import decode_header, make_header
-from email.utils import collapse_rfc2231_value, getaddresses
+from email.utils import collapse_rfc2231_value, getaddresses, parsedate_tz
 
 log = logging.getLogger("imapd")
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -95,6 +100,8 @@ class Msg:
     sha256: str              # messages.sha256
     internaldate: datetime
     flags: frozenset = frozenset()
+    gm_id: int = 0           # Gmail repositories: messages.gm_id as a number (X-GM-MSGID)
+    gm_thr: int = 0          # Gmail repositories: messages.gmail_thread_id as a number (X-GM-THRID)
 
 
 def _try_date(s):
@@ -139,10 +146,47 @@ REQUIRED_COLUMNS = {
 }
 
 
+# RFC 6154 roles. An account can name the folder for a role with `special_use_<role>` in the .ini;
+# otherwise the first folder whose name matches one of these (exactly, ignoring case) is used.
+SPECIAL_USE_ROLES = {"all": "\\All", "archive": "\\Archive", "drafts": "\\Drafts",
+                     "flagged": "\\Flagged", "junk": "\\Junk", "sent": "\\Sent",
+                     "trash": "\\Trash", "important": "\\Important"}
+# Gmail repositories: IMAP-style names and the label ids the Gmail API importer stores.
+GMAIL_ROLE_NAMES = {
+    "all": ["[Gmail]/All Mail"],
+    "sent": ["[Gmail]/Sent Mail", "SENT"],
+    "drafts": ["[Gmail]/Drafts", "DRAFT"],
+    "trash": ["[Gmail]/Trash", "TRASH"],
+    "junk": ["[Gmail]/Spam", "SPAM"],
+    "flagged": ["[Gmail]/Starred", "STARRED"],
+    "important": ["[Gmail]/Important", "IMPORTANT"],
+}
+# Generic IMAP repositories (Yahoo, Dovecot, Outlook.com, ...): names those servers use.
+IMAP_ROLE_NAMES = {
+    "sent": ["Sent", "Sent Items", "Sent Messages"],
+    "drafts": ["Drafts", "Draft"],
+    "trash": ["Trash", "Deleted", "Deleted Items", "Deleted Messages"],
+    "junk": ["Junk", "Junk Email", "Spam", "Bulk", "Bulk Mail"],
+    "archive": ["Archive"],
+}
+# Gmail label ids shown in X-GM-LABELS in Gmail's backslash form; UNREAD and CATEGORY_* are left out.
+GMAIL_SYSTEM_LABELS = {"INBOX": "\\Inbox", "SENT": "\\Sent", "DRAFT": "\\Draft", "TRASH": "\\Trash",
+                       "SPAM": "\\Spam", "STARRED": "\\Starred", "IMPORTANT": "\\Important"}
+
+
+def hex_to_int(v):
+    """Gmail ids are stored as hexadecimal text; IMAP shows them as decimal numbers."""
+    try:
+        return int(str(v).strip(), 16)
+    except (ValueError, TypeError):
+        return 0
+
+
 class ArchiveBackend:
-    def __init__(self, repo_dir, uidvalidity="auto", hide=()):
+    def __init__(self, repo_dir, uidvalidity="auto", hide=(), special_use=None):
         self.repo_dir = repo_dir
         self.hide = list(hide)
+        self.special_use_cfg = dict(special_use or {})
         meta_path = os.path.join(repo_dir, "repository.json")
         try:
             with open(meta_path, encoding="utf-8") as f:
@@ -175,6 +219,75 @@ class ArchiveBackend:
             self.uidvalidity = int(created.timestamp())
         else:
             self.uidvalidity = int(uidvalidity)
+        self.delimiter = self._detect_delimiter()
+        self.gmail_ext = self._detect_gmail_ext()
+        self.has_sources = self._has_columns("imap_sources", {"folder_id", "message_id", "server_flags"})
+        try:
+            self._roles_at_start = self.special_roles(self.folders())
+        except sqlite3.Error:
+            self._roles_at_start = {}
+
+    def _has_columns(self, table, needed):
+        try:
+            with closing(self._db()) as db:
+                have = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        except sqlite3.Error:
+            return False
+        return needed <= have
+
+    def _detect_delimiter(self):
+        """The hierarchy delimiter to report: the one the IMAP importer stored for the folders
+        (often '/', sometimes '.'), or '/' for Gmail labels, when none is stored, or when the
+        stored values disagree."""
+        if self.application == "gmail-local-repository" or not self._has_columns("folders", {"delimiter"}):
+            return "/"
+        try:
+            with closing(self._db()) as db:
+                vals = {r[0] for r in db.execute(
+                    "SELECT DISTINCT delimiter FROM folders WHERE delimiter IS NOT NULL AND delimiter <> ''")}
+        except sqlite3.Error:
+            return "/"
+        if len(vals) > 1:
+            log.warning("%s: the folders use several hierarchy delimiters %s; reporting '/'",
+                        self.repo_dir, sorted(vals))
+            return "/"
+        d = next(iter(vals), "/")
+        if len(d) != 1 or d in '"\\' or not d.isprintable():
+            log.warning("%s: unusable hierarchy delimiter %r; reporting '/'", self.repo_dir, d)
+            return "/"
+        return d
+
+    def _detect_gmail_ext(self):
+        """Do the Gmail ids, thread ids and label tables that X-GM-* needs exist?"""
+        return (self.application == "gmail-local-repository"
+                and self._has_columns("messages", {"gm_id", "gmail_thread_id"})
+                and self._has_columns("gmail_labels", {"label_id", "name", "label_type"})
+                and self._has_columns("gmail_message_labels", {"message_id", "label_id"}))
+
+    # ---- special-use folders ---------------------------------------------------------------
+    def special_roles(self, names):
+        """{folder name: [attribute, ...]} for the folders that have an RFC 6154 role."""
+        out = {}
+        defaults = GMAIL_ROLE_NAMES if self.application == "gmail-local-repository" else IMAP_ROLE_NAMES
+        by_fold = {}
+        for n in sorted(names):
+            by_fold.setdefault(n.casefold(), n)
+        for role, attr in SPECIAL_USE_ROLES.items():
+            chosen = None
+            explicit = self.special_use_cfg.get(role)
+            if explicit:
+                chosen = explicit if explicit in names else None
+            else:
+                for cand in defaults.get(role, ()):
+                    if cand.casefold() in by_fold:
+                        chosen = by_fold[cand.casefold()]
+                        break
+            if chosen:
+                out.setdefault(chosen, []).append(attr)
+        return out
+
+    def has_special_use(self):
+        return bool(self._roles_at_start)
 
     def _hidden(self, name):
         return any(fnmatch.fnmatchcase(name, pat) for pat in self.hide)
@@ -224,34 +337,89 @@ class ArchiveBackend:
                 return candidate
         return name
 
-    def load(self, folder):
-        """Return (uidvalidity, [Msg sorted by uid]). Raise KeyError if no such folder."""
+    def _find_folder(self, db, folder):
+        """(folder_id, stored name) for a requested name; KeyError if it is hidden or unknown."""
         if self._hidden(folder) and not self._is_inbox_name(folder):
             raise KeyError(folder)
+        folder = self._resolve_folder(db, folder)
+        if self._hidden(folder):
+            raise KeyError(folder)
+        row = db.execute("SELECT folder_id FROM folders WHERE name=?", (folder,)).fetchone()
+        if not row:
+            raise KeyError(folder)
+        return row[0], folder
+
+    def load(self, folder):
+        """Return (uidvalidity, [Msg sorted by uid]). Raise KeyError if no such folder."""
         with closing(self._db()) as db:
-            folder = self._resolve_folder(db, folder)
-            if self._hidden(folder):
-                raise KeyError(folder)
-            if not db.execute("SELECT 1 FROM folders WHERE name=?", (folder,)).fetchone():
-                raise KeyError(folder)
+            folder_id, folder = self._find_folder(db, folder)
+            gm = ", m.gm_id, m.gmail_thread_id" if self.gmail_ext else ""
             rows = db.execute(
                 "SELECT m.message_id, s.directory_name, m.filename, m.message_size, m.sha256, "
-                "       m.internal_date, m.imported_at, m.is_read, m.is_starred "
-                "FROM folders f "
-                "JOIN folder_messages fm ON fm.folder_id = f.folder_id "
+                "       m.internal_date, m.imported_at, m.is_read, m.is_starred" + gm + " "
+                "FROM folder_messages fm "
                 "JOIN messages m ON m.message_id = fm.message_id "
                 "JOIN message_shards s ON s.shard_id = m.shard_id "
-                "WHERE f.name = ? ORDER BY m.message_id", (folder,)).fetchall()
+                "WHERE fm.folder_id = ? ORDER BY m.message_id", (folder_id,)).fetchall()
+            extra = self._server_flags(db, folder_id) if self.has_sources else {}
         msgs = []
-        for mid, shard, fn, size, sha, idate, imported, read, star in rows:
-            flags = set()
+        for row in rows:
+            mid, shard, fn, size, sha, idate, imported, read, star = row[:9]
+            flags = set(extra.get(mid, ()))
             if read:
                 flags.add("\\Seen")
             if star:
                 flags.add("\\Flagged")
+            kw = dict(gm_id=hex_to_int(row[9]), gm_thr=hex_to_int(row[10])) if self.gmail_ext else {}
             msgs.append(Msg(mid, os.path.join(self.msg_root, shard, fn), size, sha,
-                            parse_date(idate, imported), frozenset(flags)))
+                            parse_date(idate, imported), frozenset(flags), **kw))
         return self.uidvalidity, msgs
+
+    @staticmethod
+    def _server_flags(db, folder_id):
+        """{message_id: {'\\Answered', '\\Draft'}} from the flags the IMAP importer recorded for this
+        folder when it imported the message (it never updates them later). \\Deleted, \\Recent
+        and keywords are not exposed."""
+        want = {"\\answered": "\\Answered", "\\draft": "\\Draft"}
+        out = {}
+        for mid, flags in db.execute("SELECT message_id, server_flags FROM imap_sources "
+                                     "WHERE folder_id = ? AND message_id IS NOT NULL "
+                                     "AND server_flags IS NOT NULL", (folder_id,)):
+            for tok in re.findall(r"\\[A-Za-z]+", str(flags).lower()):
+                if tok in want:
+                    out.setdefault(mid, set()).add(want[tok])
+        return out
+
+    def status(self, folder):
+        """(uidvalidity, messages, uidnext, unseen, size) from SQL, without building Msg objects.
+        Raise KeyError if there is no such folder. Agrees with what SELECT reports."""
+        with closing(self._db()) as db:
+            folder_id, _ = self._find_folder(db, folder)
+            n, top, size, unseen = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(m.message_id), 0), COALESCE(SUM(m.message_size), 0), "
+                "       COALESCE(SUM(CASE WHEN m.is_read THEN 0 ELSE 1 END), 0) "
+                "FROM folder_messages fm "
+                "JOIN messages m ON m.message_id = fm.message_id "
+                "JOIN message_shards s ON s.shard_id = m.shard_id "
+                "WHERE fm.folder_id = ?", (folder_id,)).fetchone()
+        return self.uidvalidity, n, (top + 1) if n else 1, unseen, size
+
+    def all_labels(self):
+        """{message_id: [X-GM-LABELS token, ...]} for every message (Gmail repositories only): system
+        labels as \\Inbox, \\Sent, ...; user labels by name. UNREAD and CATEGORY_* are left out."""
+        out = {}
+        with closing(self._db()) as db:
+            for mid, lid, name, ltype in db.execute(
+                    "SELECT ml.message_id, l.label_id, l.name, l.label_type FROM gmail_message_labels ml "
+                    "JOIN gmail_labels l ON l.label_id = ml.label_id ORDER BY ml.message_id, l.name"):
+                if str(ltype).lower() == "system" or str(lid).upper() in GMAIL_SYSTEM_LABELS:
+                    tok = GMAIL_SYSTEM_LABELS.get(str(lid).upper())
+                    if tok is None:
+                        continue
+                    out.setdefault(mid, []).append(tok.encode())
+                else:
+                    out.setdefault(mid, []).append(q(utf7_encode(str(name))))
+        return out
 
     def iter_messages(self):
         """Every message in the repository as a Msg without flags or dates (ignores
@@ -374,8 +542,9 @@ def utf7_decode(s):
 
 
 class Loaded:
-    def __init__(self, raw):
+    def __init__(self, raw, fold=None):
         self.raw = raw
+        self._fold = fold or str.lower      # text rules' fold(); lower() when used on its own
         self._parsed = None
         self._text = None
         self._tree = None
@@ -404,7 +573,7 @@ class Loaded:
                             p.get_content_charset() or "utf-8", "replace"))
                     except Exception:
                         pass
-            self._text = "\n".join(out).lower()
+            self._text = self._fold("\n".join(out))
         return self._text
 
 
@@ -639,6 +808,37 @@ def bodystructure(p, ext):
     if ext:
         f += [b"NIL", disposition(msg), b"NIL", b"NIL"]
     return b"(" + b" ".join(f) + b")"
+
+
+BINARYRE = re.compile(r"BINARY(\.PEEK|\.SIZE)?\[(\d+(?:\.\d+)*)?\](?:<(\d+)(?:\.(\d+))?>)?$", re.I)
+
+
+def is_text_charset(name):
+    """Is `name` a codec that turns bytes into text? ('hex', 'base64', 'zlib', 'rot13' and the like
+    are codecs too, but not charsets.)"""
+    try:
+        codecs.lookup(name)
+    except LookupError:
+        return False
+    try:
+        return isinstance(b"a".decode(name), str)
+    except UnicodeDecodeError:           # a real charset that just does not accept this byte (UTF-16)
+        return True
+    except Exception:                    # noqa: BLE001  binascii.Error, zlib.error, LookupError, ...
+        return False
+
+
+def decode_transfer_encoding(raw, cte):
+    """The bytes of a part with its Content-Transfer-Encoding removed (RFC 3516 BINARY)."""
+    cte = (cte or "7bit").strip().lower()
+    if cte in ("7bit", "8bit", "binary"):
+        return raw
+    if cte == "base64":
+        clean = re.sub(rb"[^A-Za-z0-9+/]", b"", raw.split(b"=", 1)[0])
+        return base64.b64decode(clean + b"=" * (-len(clean) % 4))
+    if cte == "quoted-printable":
+        return quopri.decodestring(raw)
+    raise Err("NO", f"[UNKNOWN-CTE] cannot decode Content-Transfer-Encoding {cte[:40]!r}")
 
 
 SPEC = re.compile(
@@ -902,12 +1102,94 @@ MACROS = {"ALL": ["FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE"],
 
 
 # ============================================================================
+# Text rules: every case-folding / normalisation / base-subject decision lives here
+# ============================================================================
+SERVER_VERSION = "2026.12"
+
+
+class TextRules:
+    """How text is compared and sorted (RFC 3501 SEARCH, RFC 5256 SORT). English only for now.
+
+    Everything that compares text goes through one rules object, chosen by `[server]
+    search_language`, so that another language can be added as one more class (and one entry in
+    TEXT_RULES) without touching the protocol code. Anything stored on disk keeps text unfolded and
+    folds it when it is used, so changing the rules never invalidates the metadata cache.
+    """
+    name = "en"
+
+    def fold(self, s):
+        """Case-insensitive, canonical form for comparing: NFC, then Unicode case folding."""
+        return unicodedata.normalize("NFC", s).casefold()
+
+    _BLOB = r"\[[^\[\]]*\][ \t]*"
+    _LEADER = re.compile(r"^(?:" + _BLOB + r")*(?:re|fwd?)[ \t]*(?:\[[^\[\]]*\])?[ \t]*:[ \t]*", re.I)
+    _BLOB_START = re.compile(r"^" + _BLOB)
+    _TRAILER = re.compile(r"[ \t]*\(fwd\)[ \t]*$", re.I)
+    _FWD_WRAP = re.compile(r"^\[fwd:[ \t]*(.*)\][ \t]*$", re.I | re.S)
+
+    def base_subject(self, subject):
+        """RFC 5256 section 2.1: the subject without 'Re:', 'Fw:', 'Fwd:', '[tags]' and '(fwd)'."""
+        s = re.sub(r"[ \t\r\n]+", " ", subject or "").strip()
+        while True:
+            before = s
+            while self._TRAILER.search(s):
+                s = self._TRAILER.sub("", s).rstrip()
+            while True:                                  # leaders and blobs
+                m = self._LEADER.match(s)
+                if m and s[m.end():]:
+                    s = s[m.end():]
+                    continue
+                m = self._BLOB_START.match(s)
+                if m and s[m.end():]:
+                    s = s[m.end():]
+                    continue
+                break
+            m = self._FWD_WRAP.match(s)
+            if m and m.group(1).strip():
+                s = m.group(1).strip()
+            if s == before:
+                return s.strip()
+
+    def sort_key(self, s):
+        return self.fold(s)
+
+
+TEXT_RULES = {"en": TextRules()}
+
+
+# ============================================================================
 # Metadata cache (optional, off by default): [server] metadata_cache = true
 # ============================================================================
-CACHE_FORMAT = 1               # bump when envelope()/bodystructure()/scan_mime() output changes
+CACHE_FORMAT = 2               # bump when envelope()/bodystructure()/scan_mime() output changes
 CACHE_COLUMNS = ("From", "To", "Cc", "Bcc", "Subject")   # headers the metadata searches look at
 _COLUMN_NAMES = tuple(c.lower() for c in CACHE_COLUMNS)
-MetaRow = namedtuple("MetaRow", "envelope bs bs_basic header cols")
+MetaRow = namedtuple("MetaRow", "envelope bs bs_basic header cols sortf")
+
+
+def first_mailbox(msg, name):
+    """The mailbox (local part) of the first address in header `name`, or None (RFC 5256 sort key)."""
+    v = hdr(msg, name)
+    if v is None:
+        return None
+    for _, addr in getaddresses([v]):
+        if addr:
+            return addr.rsplit("@", 1)[0] if "@" in addr else addr
+    return None
+
+
+def sort_fields(msg):
+    """(first From mailbox, first To mailbox, first Cc mailbox, sent time as a UTC timestamp, sent
+    day as written) for SORT and the SENT* search keys. Unparseable or missing dates are None."""
+    sent = day = None
+    v = hdr(msg, "Date")
+    pt = parsedate_tz(v) if v else None
+    if pt:
+        try:
+            day = date(pt[0], pt[1], pt[2]).toordinal()
+            sent = float(calendar.timegm(pt[:6]) - (pt[9] or 0))
+        except (ValueError, OverflowError):
+            day = sent = None
+    return (first_mailbox(msg, "From"), first_mailbox(msg, "To"), first_mailbox(msg, "Cc"), sent, day)
 
 
 def compute_meta(raw, tree=None):
@@ -925,7 +1207,7 @@ def compute_meta(raw, tree=None):
         v = hdr(msg, name)
         cols.append(None if v is None else dec(v))
     return MetaRow(envelope(msg), bodystructure(tree, True), bodystructure(tree, False),
-                   zlib.compress(tree.header, 6), tuple(cols))
+                   zlib.compress(tree.header, 6), tuple(cols), sort_fields(msg))
 
 
 class MetaCache:
@@ -972,20 +1254,24 @@ class MetaCache:
                 c = self._connect()
                 try:
                     c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                    c.execute("CREATE TABLE IF NOT EXISTS msg(message_id INTEGER PRIMARY KEY, "
-                              "sha256 TEXT NOT NULL, size INTEGER NOT NULL, envelope BLOB NOT NULL, "
-                              "bs BLOB NOT NULL, bs_basic BLOB NOT NULL, header BLOB NOT NULL, "
-                              "c_from TEXT, c_to TEXT, c_cc TEXT, c_bcc TEXT, c_subject TEXT)")
                     stamp = f"{CACHE_FORMAT}/py{sys.version_info[0]}.{sys.version_info[1]}"
                     row = c.execute("SELECT value FROM meta WHERE key='stamp'").fetchone()
+                    create = ("CREATE TABLE IF NOT EXISTS msg(message_id INTEGER PRIMARY KEY, "
+                              "sha256 TEXT NOT NULL, size INTEGER NOT NULL, envelope BLOB NOT NULL, "
+                              "bs BLOB NOT NULL, bs_basic BLOB NOT NULL, header BLOB NOT NULL, "
+                              "c_from TEXT, c_to TEXT, c_cc TEXT, c_bcc TEXT, c_subject TEXT, "
+                              "a_from TEXT, a_to TEXT, a_cc TEXT, d_sent REAL, d_day INTEGER)")
                     if row is None or row[0] != stamp:
                         if row is not None:
                             log.info("metadata cache for %s was built by another version (%s); "
                                      "starting empty", self.name, row[0])
                         c.execute("BEGIN IMMEDIATE")
-                        c.execute("DELETE FROM msg")
+                        c.execute("DROP TABLE IF EXISTS msg")
+                        c.execute(create)
                         c.execute("INSERT OR REPLACE INTO meta VALUES('stamp', ?)", (stamp,))
                         c.execute("COMMIT")
+                    else:
+                        c.execute(create)
                 finally:
                     c.close()
                 return
@@ -1021,7 +1307,8 @@ class MetaCache:
         try:
             r = self._conn().execute(
                 "SELECT sha256, size, envelope, bs, bs_basic, header, c_from, c_to, c_cc, c_bcc, "
-                "c_subject FROM msg WHERE message_id=?", (m.uid,)).fetchone()
+                "c_subject, a_from, a_to, a_cc, d_sent, d_day FROM msg WHERE message_id=?",
+                (m.uid,)).fetchone()
         except (sqlite3.Error, OSError) as e:
             self._fail(e)
             return None
@@ -1031,7 +1318,7 @@ class MetaCache:
             return None
         with self.lock:
             self.hits += 1
-        return MetaRow(r[2], r[3], r[4], r[5], tuple(r[6:11]))
+        return MetaRow(r[2], r[3], r[4], r[5], tuple(r[6:11]), tuple(r[11:16]))
 
     def put(self, m, meta):
         """Queue an entry; it is written when FLUSH_AT rows are waiting or on flush()."""
@@ -1039,7 +1326,7 @@ class MetaCache:
         if buf is None:
             buf = self.local.buf = []
         buf.append((m.uid, m.sha256.lower(), m.size, meta.envelope, meta.bs, meta.bs_basic,
-                    meta.header, *meta.cols))
+                    meta.header, *meta.cols, *meta.sortf))
         if len(buf) >= self.FLUSH_AT:
             self.flush()
 
@@ -1051,7 +1338,7 @@ class MetaCache:
         try:
             c = self._conn()
             c.execute("BEGIN IMMEDIATE")
-            c.executemany("INSERT OR REPLACE INTO msg VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            c.executemany("INSERT OR REPLACE INTO msg VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             c.execute("COMMIT")
             with self.lock:
                 self.writes += len(rows)
@@ -1110,7 +1397,7 @@ def stat_name(cmd, args=None):
         return "(unknown)"
     name = cmd.upper()
     if cmd == "uid" and args and isinstance(args[0], str) \
-            and args[0].upper() in ("FETCH", "SEARCH", "STORE", "COPY", "EXPUNGE"):
+            and args[0].upper() in ("FETCH", "SEARCH", "SORT", "STORE", "COPY", "EXPUNGE"):
         name += " " + args[0].upper()
     return name
 
@@ -1205,6 +1492,9 @@ class Session:
         self.executor = executor        # worker threads for blocking work; None = loop default
         self.stats = stats if stats is not None else Stats()
         self.throttle = throttle        # LoginThrottle or None (no throttling)
+        self.rules = getattr(cfg, "text_rules", None) or TEXT_RULES["en"]
+        self._labels = None             # X-GM-LABELS tokens per message id, loaded on first use
+        self.tag = ""                   # tag of the command being run (ESEARCH replies carry it)
         self.peer = (writer.get_extra_info("peername") or ("?",))[0]
         self.account = self.backend = None   # bound at LOGIN: a session sees one account only
         self.failed_logins = 0
@@ -1265,7 +1555,7 @@ class Session:
         line = await self._readline()
         if not line:
             return None
-        line = line.decode("utf-8", "replace").rstrip("\r\n")
+        line = line.decode("utf-8", "surrogateescape").rstrip("\r\n")
         total = len(line)
         while True:  # fold client literals into quoted strings
             m = re.search(r"\{(\d+)(\+?)\}$", line)
@@ -1281,8 +1571,8 @@ class Session:
                           fatal=nonsync)
             if not nonsync:
                 await self.send(b"+ ready\r\n")
-            data = (await self.reader.readexactly(n)).decode("utf-8", "replace")
-            rest = (await self._readline()).decode("utf-8", "replace").rstrip("\r\n")
+            data = (await self.reader.readexactly(n)).decode("utf-8", "surrogateescape")
+            rest = (await self._readline()).decode("utf-8", "surrogateescape").rstrip("\r\n")
             line = line[:m.start()] + '"' + data.replace("\\", "\\\\").replace('"', '\\"') + '"' + rest
 
     def _read_timeout(self, started):
@@ -1299,7 +1589,7 @@ class Session:
     async def run(self):
         started = time.monotonic()
         try:
-            await self.send(b"* OK [CAPABILITY IMAP4rev1] archive server ready\r\n")
+            await self.send(f"* OK [CAPABILITY {self.capabilities()}] archive server ready\r\n")
             while not self.closing:
                 try:
                     line = await asyncio.wait_for(self.read_command(), self._read_timeout(started))
@@ -1324,12 +1614,18 @@ class Session:
                     await self.send(f"{m.group(1) if m else '*'} BAD missing command\r\n")
                     continue
                 tag, cmd = m.group(1), m.group(2).lower()
+                self.tag = tag
                 t0, stat = time.monotonic(), stat_name(cmd)
                 try:
                     h = getattr(self, "cmd_" + cmd, None)
                     if h is None:
                         raise Err("BAD", "unknown command")
-                    args = tokenize(m.group(3) or "")
+                    rest = m.group(3) or ""
+                    if cmd not in ("search", "sort", "uid"):
+                        # Only SEARCH/SORT can use a client's own charset; everywhere else bytes
+                        # that are not UTF-8 are replaced, as they always were.
+                        rest = rest.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+                    args = tokenize(rest)
                     stat = stat_name(cmd, args)
                     text = await h(args)
                     await self.send(f"{tag} OK {text or cmd.upper() + ' completed'}\r\n")
@@ -1381,8 +1677,35 @@ class Session:
             raise Err("NO", "select a mailbox first")
 
     # ---- any state ---------------------------------------------------------
+    # Capabilities every account has; the account-specific ones (SPECIAL-USE, X-GM-EXT-1) are
+    # added after login, when the account is known. This is the one place that builds the list:
+    # the greeting, CAPABILITY and the code in the reply to LOGIN all use it.
+    BASE_CAPABILITIES = ("IMAP4rev1", "UNSELECT", "LITERAL+", "NAMESPACE", "ID", "CHILDREN",
+                         "ESEARCH", "SORT", "WITHIN", "STATUS=SIZE", "BINARY", "LIST-EXTENDED",
+                         "LIST-STATUS")
+
+    def capabilities(self):
+        caps = list(self.BASE_CAPABILITIES)
+        if self.backend is not None:
+            if self.backend.has_special_use():
+                caps.append("SPECIAL-USE")
+            if self.backend.gmail_ext:
+                caps.append("X-GM-EXT-1")
+        return " ".join(caps)
+
     async def cmd_capability(self, a):
-        await self.send(b"* CAPABILITY IMAP4rev1\r\n")
+        await self.send(f"* CAPABILITY {self.capabilities()}\r\n")
+
+    async def cmd_namespace(self, a):
+        self.need_auth()
+        await self.send(f'* NAMESPACE (("" "{self.backend.delimiter}")) NIL NIL\r\n')
+
+    async def cmd_id(self, a):
+        # RFC 2971: any state. The client's identification is accepted and ignored (not logged).
+        if len(a) != 1 or not (a[0] == [] or isinstance(a[0], list) or
+                               (isinstance(a[0], str) and a[0].upper() == "NIL")):
+            raise Err("BAD", "ID (field value ...) or NIL")
+        await self.send(f'* ID ("name" "imap_archive_server" "version" "{SERVER_VERSION}")\r\n')
 
     async def cmd_noop(self, a):
         pass
@@ -1423,25 +1746,106 @@ class Session:
             self.throttle.record_success(self.peer)
         self.state = "auth"
         log.info("login: %s from %s", acct.name, self.peer)
-        return "LOGIN completed"
+        return f"[CAPABILITY {self.capabilities()}] LOGIN completed"
 
     # ---- authenticated -----------------------------------------------------
+    STATUS_ITEMS = ("MESSAGES", "UIDNEXT", "UIDVALIDITY", "UNSEEN", "RECENT", "SIZE")
+
+    def status_text(self, st, items):
+        """'MESSAGES 4 UNSEEN 1' for the items asked; st is ArchiveBackend.status()'s tuple."""
+        uv, n, uidnext, unseen, size = st
+        vals = {"MESSAGES": n, "UIDNEXT": uidnext, "UIDVALIDITY": uv, "UNSEEN": unseen,
+                "RECENT": 0, "SIZE": size}
+        out = []
+        for it in items:
+            u = str(it).upper()
+            if u not in vals:
+                raise Err("BAD", f"unknown status item {it}")
+            out.append(f"{u} {vals[u]}")
+        return " ".join(out)
+
+    def _parse_list_args(self, a, kw):
+        """LIST [(selection options)] reference (pattern ...) [RETURN (options)]  (RFC 5258)."""
+        a = list(a)
+        selection, status_items = [], None
+        if kw == "LIST" and a and isinstance(a[0], list):
+            selection = [str(x).upper() for x in a.pop(0)]
+            for opt in selection:
+                if opt != "SPECIAL-USE":
+                    raise Err("BAD", f"unsupported LIST selection option {opt}")
+        if len(a) < 2 or not isinstance(a[0], str) or not isinstance(a[1], (str, list)):
+            raise Err("BAD", f"{kw} reference mailbox")
+        ref, pats = a[0], a[1]
+        patterns = pats if isinstance(pats, list) else [pats]
+        if not all(isinstance(x, str) for x in patterns) or (isinstance(pats, list) and kw != "LIST"):
+            raise Err("BAD", f"{kw} reference mailbox")
+        rest = a[2:]
+        if rest:
+            if kw != "LIST" or len(rest) != 2 or str(rest[0]).upper() != "RETURN" \
+                    or not isinstance(rest[1], list):
+                raise Err("BAD", "LIST ... RETURN (options)")
+            opts, k = rest[1], 0
+            while k < len(opts):
+                o = str(opts[k]).upper()
+                if o in ("CHILDREN", "SPECIAL-USE"):           # always returned
+                    k += 1
+                elif o == "STATUS":
+                    if k + 1 >= len(opts) or not isinstance(opts[k + 1], list):
+                        raise Err("BAD", "RETURN STATUS (items)")
+                    status_items = opts[k + 1]
+                    for it in status_items:
+                        if str(it).upper() not in self.STATUS_ITEMS:
+                            raise Err("BAD", f"unknown status item {it}")
+                    k += 2
+                else:
+                    raise Err("BAD", f"unsupported LIST return option {o}")
+        return selection, ref, patterns, status_items
+
     async def _list(self, a, kw):
         self.need_auth()
-        if len(a) < 2:
-            raise Err("BAD", f"{kw} reference mailbox")
-        ref, pat = a[0], a[1]
-        if pat == "":
-            await self.send(f'* {kw} (\\Noselect) "/" ""\r\n')
+        selection, ref, patterns, status_items = self._parse_list_args(a, kw)
+        d = self.backend.delimiter
+        if patterns == [""]:
+            await self.send(f'* {kw} (\\Noselect) "{d}" ""\r\n')
             return
-        rx = re.compile("^" + "".join(
-            ".*" if c == "*" else "[^/]*" if c == "%" else re.escape(c)
-            for c in ref + pat) + "$")
-        inbox_only = self.backend._is_inbox_name(ref + pat)   # LIST "" "inbox" finds 'Inbox'
-        for f in await self._run(self.backend.folders):
-            enc = utf7_encode(f)
-            if rx.match(enc) or (inbox_only and self.backend._is_inbox_name(f)):
-                await self.send(f"* {kw} () \"/\" ".encode() + q(enc) + b"\r\n")
+        names = await self._run(self.backend.folders)
+        stored, synthesised = set(names), set()
+        for n in names:                      # parents that exist only as part of a longer name
+            parts = n.split(d)
+            for k in range(1, len(parts)):
+                parent = d.join(parts[:k])
+                if parent and parent not in stored:
+                    synthesised.add(parent)
+        entries = sorted(stored | synthesised)
+        has_children = set()
+        for e in entries:
+            parts = e.split(d)
+            for k in range(1, len(parts)):
+                has_children.add(d.join(parts[:k]))
+        roles = self.backend.special_roles(names)
+        wild = "[^" + re.escape(d) + "]*"
+        matchers = []
+        for pat in patterns:
+            matchers.append((re.compile("^" + "".join(".*" if c == "*" else wild if c == "%" else re.escape(c)
+                                                      for c in ref + pat) + "$"),
+                             self.backend._is_inbox_name(ref + pat)))   # LIST "" "inbox" finds 'Inbox'
+        for e in entries:
+            enc = utf7_encode(e)
+            if not any(rx.match(enc) or (inbox and self.backend._is_inbox_name(e)) for rx, inbox in matchers):
+                continue
+            if "SPECIAL-USE" in selection and e not in roles:
+                continue
+            if e in synthesised:
+                attrs = ["\\Noselect", "\\HasChildren"]
+            else:
+                attrs = ["\\HasChildren" if e in has_children else "\\HasNoChildren"] + roles.get(e, [])
+            await self.send(f'* {kw} ({" ".join(attrs)}) "{d}" '.encode() + q(enc) + b"\r\n")
+            if status_items is not None and e not in synthesised:
+                try:
+                    st = await self._run(self.backend.status, e)
+                except KeyError:
+                    continue
+                await self.send(b"* STATUS " + q(enc) + f" ({self.status_text(st, status_items)})\r\n".encode())
 
     async def cmd_list(self, a):
         await self._list(a, "LIST")
@@ -1456,23 +1860,14 @@ class Session:
 
     async def cmd_status(self, a):
         self.need_auth()
-        name, items = a[0], a[1]
+        if len(a) != 2 or not isinstance(a[0], str) or not isinstance(a[1], list):
+            raise Err("BAD", "STATUS mailbox (items)")
+        name, items = a
         try:
-            uv, msgs = await self._run(self.backend.load, utf7_decode(name))
+            st = await self._run(self.backend.status, utf7_decode(name))
         except KeyError:
             raise Err("NO", "no such mailbox")
-        out = []
-        for it in items:
-            u = it.upper()
-            val = {"MESSAGES": len(msgs),
-                   "UIDNEXT": (msgs[-1].uid + 1) if msgs else 1,
-                   "UIDVALIDITY": uv,
-                   "UNSEEN": sum("\\Seen" not in m.flags for m in msgs),
-                   "RECENT": 0}.get(u)
-            if val is None:
-                raise Err("BAD", f"unknown status item {it}")
-            out.append(f"{u} {val}")
-        await self.send(f"* STATUS ".encode() + q(name) + f" ({' '.join(out)})\r\n".encode())
+        await self.send(b"* STATUS " + q(name) + f" ({self.status_text(st, items)})\r\n".encode())
 
     async def _select(self, a, cmd):
         self.need_auth()
@@ -1485,8 +1880,11 @@ class Session:
         except KeyError:
             raise Err("NO", "no such mailbox")
         self.state, self.msgs, self.folder = "selected", msgs, a[0]
+        self._labels = None
+        first_unseen = next((k for k, m in enumerate(msgs, 1) if "\\Seen" not in m.flags), None)
+        unseen_line = f"* OK [UNSEEN {first_unseen}] first unseen message\r\n" if first_unseen else ""
         await self.send(
-            f"* FLAGS ({ALL_FLAGS})\r\n* {len(msgs)} EXISTS\r\n* 0 RECENT\r\n"
+            f"* FLAGS ({ALL_FLAGS})\r\n* {len(msgs)} EXISTS\r\n* 0 RECENT\r\n" + unseen_line +
             f"* OK [UIDVALIDITY {uv}] UIDs valid\r\n"
             f"* OK [UIDNEXT {(msgs[-1].uid + 1) if msgs else 1}] predicted next UID\r\n"
             f"* OK [PERMANENTFLAGS ()] read-only\r\n")
@@ -1515,6 +1913,32 @@ class Session:
     cmd_create = cmd_delete = cmd_rename = _ro
 
     # ---- selected: FETCH / SEARCH -----------------------------------------
+    def binary_item(self, m, bm):
+        """BINARY[n], BINARY.PEEK[n] and BINARY.SIZE[n] (RFC 3516): the part with its
+        Content-Transfer-Encoding removed. Multiparts and attached messages are returned as they are."""
+        kind, path, origin, size = bm.groups()
+        L = self.loaded(m)
+        if path is None:
+            data = L.raw
+        else:
+            part = find_part(L.tree, [int(x) for x in path.split(".")])
+            if part is None:
+                data = b""
+            else:
+                if part.size > getattr(self.cfg, "binary_max_bytes", 64 * 2 ** 20):
+                    raise Err("NO", "[TOOBIG] the part is too large to decode")
+                composite = part.children is not None or part.embedded is not None
+                data = part.body if composite else decode_transfer_encoding(
+                    part.body, hdr(part.msg, "Content-Transfer-Encoding"))
+        if kind and kind.upper() == ".SIZE":
+            return b"BINARY.SIZE[%s] %d" % ((path or "").encode(), len(data))
+        label = b"BINARY[%s]" % (path or "").encode()
+        if origin is not None:
+            o = int(origin)
+            data = data[o:o + int(size)] if size is not None else data[o:]
+            label += b"<%d>" % o
+        return label + b" ~{%d}\r\n" % len(data) + data
+
     def meta_for(self, m):
         """The cached metadata of message m (read from the message and cached on a miss), or None
         when the metadata cache is off or has switched itself off."""
@@ -1583,7 +2007,7 @@ class Session:
                           m.uid, m.path)
             if b"\n" in raw and b"\r\n" not in raw:
                 log.warning("uid=%s has LF-only line endings; IMAP clients may misbehave", m.uid)
-            L = self.cache[m.uid] = Loaded(raw)
+            L = self.cache[m.uid] = Loaded(raw, self.rules.fold)
             if len(self.cache) > self.cfg.cache_messages:
                 self.cache.popitem(last=False)
         return L
@@ -1601,6 +2025,19 @@ class Session:
             return b'INTERNALDATE "' + fmt_date(m.internaldate).encode() + b'"'
         if u == "RFC822.SIZE":
             return b"RFC822.SIZE %d" % self.msg_size(m)
+        if u in ("X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS"):
+            if not self.backend.gmail_ext:
+                raise Err("BAD", f"unsupported fetch item {it}")
+            if u == "X-GM-MSGID":
+                return b"X-GM-MSGID %d" % m.gm_id
+            if u == "X-GM-THRID":
+                return b"X-GM-THRID %d" % m.gm_thr
+            if self._labels is None:
+                self._labels = self.backend.all_labels()
+            return b"X-GM-LABELS (" + b" ".join(self._labels.get(m.uid, ())) + b")"
+        bm = BINARYRE.match(it)
+        if bm:
+            return self.binary_item(m, bm)
         if u == "ENVELOPE":
             meta = self.meta_for(m)
             if meta is not None:
@@ -1704,13 +2141,15 @@ class Session:
             pos[0] += 1
             return toks[pos[0] - 1]
 
+        fold = self.rules.fold
+
         def hsub(name, needle):
-            needle = needle.lower()
+            needle = fold(needle)
 
             def pred(i, m):
                 v = self.header_text(m, name)
                 # RFC 3501: an empty string matches every message that has the header.
-                return v is not None and needle in v.lower()
+                return v is not None and needle in fold(v)
             return pred
 
         def one(d=0):
@@ -1743,6 +2182,35 @@ class Session:
             if u == "UID":
                 r = parse_set(nxt(), maxuid)
                 return lambda i, m: in_set(m.uid, r)
+            if u in ("KEYWORD", "UNKEYWORD"):              # no keywords are stored
+                nxt()
+                return (lambda i, m: False) if u == "KEYWORD" else (lambda i, m: True)
+            if u in ("SENTBEFORE", "SENTON", "SENTSINCE"):
+                day = parse_imap_date(nxt()).toordinal()   # the date as written, ignoring time and zone
+
+                def sent_pred(i, m):
+                    v = self.sent_day(m)
+                    if v is None:                          # no or unreadable Date header: never matches
+                        return False
+                    return v < day if u == "SENTBEFORE" else v == day if u == "SENTON" else v >= day
+                return sent_pred
+            if u in ("OLDER", "YOUNGER"):                  # RFC 5032 WITHIN
+                secs = int(nxt())
+                if secs < 1:
+                    raise Err("BAD", f"{u} needs a positive number of seconds")
+                now = datetime.now(timezone.utc)
+
+                def age_pred(i, m):
+                    idate = m.internaldate if m.internaldate.tzinfo else m.internaldate.replace(tzinfo=timezone.utc)
+                    age = (now - idate).total_seconds()
+                    return age >= secs if u == "OLDER" else age <= secs
+                return age_pred
+            if u in ("X-GM-MSGID", "X-GM-THRID"):
+                if not self.backend.gmail_ext:
+                    raise Err("BAD", f"unsupported search key {t}")
+                want = int(nxt())
+                attr = "gm_id" if u == "X-GM-MSGID" else "gm_thr"
+                return lambda i, m: getattr(m, attr) == want
             if re.fullmatch(r"[\d*:,]+", t):
                 r = parse_set(t, n)
                 return lambda i, m: in_set(i, r)
@@ -1752,11 +2220,13 @@ class Session:
                 name, val = nxt(), nxt()
                 return hsub(name, val)
             if u in ("BODY", "TEXT"):
-                needle = nxt().lower()
+                given = nxt()
+                needle = fold(given)
                 if u == "BODY":
                     return lambda i, m: needle in self.loaded(m).text
+                raw_needle = given.lower()      # the raw bytes are compared as before: lower-cased latin-1
                 return lambda i, m: needle in self.loaded(m).text or \
-                    needle in self.loaded(m).raw.lower().decode("latin-1")
+                    raw_needle in self.loaded(m).raw.lower().decode("latin-1")
             if u in ("SINCE", "BEFORE", "ON"):
                 d = parse_imap_date(nxt())
                 if u == "SINCE":
@@ -1775,8 +2245,35 @@ class Session:
             preds.append(one())
         return lambda i, m: all(p(i, m) for p in preds)
 
-    def _search_chunk(self, pred, pos, uid_mode, hits):
-        """Evaluate pred on self.msgs[pos:] for about SEARCH_SLICE_SECONDS; return the next pos."""
+    BADCHARSET = "[BADCHARSET (UTF-8 US-ASCII ISO-8859-1)] unsupported charset"
+
+    def prepare_search_tokens(self, toks):
+        """Apply `CHARSET name` (if the criteria start with one): every string is decoded from the
+        client's bytes with that charset. Without it, text is UTF-8 and bad bytes are replaced."""
+        toks = list(toks)
+        charset = None
+        if toks and isinstance(toks[0], str) and toks[0].upper() == "CHARSET":
+            if len(toks) < 2 or not isinstance(toks[1], str):
+                raise Err("BAD", "SEARCH CHARSET name criteria")
+            charset = toks[1]
+            toks = toks[2:]
+            if not is_text_charset(charset):
+                raise Err("NO", self.BADCHARSET)
+        errors = "replace" if charset is None else "strict"
+
+        def conv(t):
+            if isinstance(t, list):
+                return [conv(x) for x in t]
+            raw = t.encode("utf-8", "surrogateescape")
+            try:
+                return raw.decode(charset or "utf-8", errors)
+            except (UnicodeError, ValueError):
+                raise Err("BAD", f"the text is not valid {charset}")
+        return conv(toks)
+
+    def _search_chunk(self, pred, pos, hits):
+        """Evaluate pred on self.msgs[pos:] for about SEARCH_SLICE_SECONDS, appending (sequence
+        number, message) for each match; return the next pos."""
         msgs = self.msgs
         end = time.monotonic() + SEARCH_SLICE_SECONDS
         try:
@@ -1784,30 +2281,150 @@ class Session:
                 m = msgs[pos]
                 pos += 1
                 if pred(pos, m):
-                    hits.append(m.uid if uid_mode else pos)
+                    hits.append((pos, m))
                 if time.monotonic() >= end:
                     break
         finally:
             self.flush_cache()
         return pos
 
-    async def _search(self, a, uid_mode):
-        self.need_sel()
-        if len(a) >= 2 and isinstance(a[0], str) and a[0].upper() == "CHARSET":
-            a = a[2:]
-        pred = self.parse_search(a)
+    async def _matching(self, pred):
         # A text search reads and parses every message in the folder. That runs on a worker
         # thread in short slices; between slices this connection checks that the client is
         # still there, so a client that gives up does not leave the server grinding on.
         hits, pos = [], 0
         while pos < len(self.msgs):
-            pos = await self._run(self._search_chunk, pred, pos, uid_mode, hits)
+            pos = await self._run(self._search_chunk, pred, pos, hits)
             if pos < len(self.msgs) and self.reader.at_eof():
                 raise ClientGone()
-        await self.send(("* SEARCH" + "".join(f" {h}" for h in hits) + "\r\n"))
+        return hits
+
+    @staticmethod
+    def compress_set(nums):
+        """[1, 2, 3, 5, 7, 8] -> '1:3,5,7:8' (nums ascending)."""
+        out, k = [], 0
+        while k < len(nums):
+            j = k
+            while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+                j += 1
+            out.append(str(nums[k]) if j == k else f"{nums[k]}:{nums[j]}")
+            k = j + 1
+        return ",".join(out)
+
+    async def _search(self, a, uid_mode):
+        self.need_sel()
+        a, ret = list(a), None
+        if a and isinstance(a[0], str) and a[0].upper() == "RETURN":    # RFC 4731 ESEARCH
+            if len(a) < 2 or not isinstance(a[1], list):
+                raise Err("BAD", "SEARCH RETURN (options) criteria")
+            ret = [str(x).upper() for x in a[1]] or ["ALL"]
+            for o in ret:
+                if o not in ("MIN", "MAX", "ALL", "COUNT"):
+                    raise Err("BAD", f"unsupported search return option {o}")
+            a = a[2:]
+        pred = self.parse_search(self.prepare_search_tokens(a))
+        pairs = await self._matching(pred)
+        nums = [m.uid if uid_mode else seq for seq, m in pairs]
+        if ret is None:
+            await self.send("* SEARCH" + "".join(f" {h}" for h in nums) + "\r\n")
+            return
+        tag = self.tag.replace("\\", "\\\\").replace('"', '\\"')
+        parts = [f'(TAG "{tag}")'] + (["UID"] if uid_mode else [])
+        if nums and "MIN" in ret:
+            parts.append(f"MIN {nums[0]}")
+        if nums and "MAX" in ret:
+            parts.append(f"MAX {nums[-1]}")
+        if "COUNT" in ret:
+            parts.append(f"COUNT {len(nums)}")
+        if nums and "ALL" in ret:
+            parts.append("ALL " + self.compress_set(nums))
+        await self.send("* ESEARCH " + " ".join(parts) + "\r\n")
 
     async def cmd_search(self, a):
         await self._search(a, False)
+
+    # ---- SORT (RFC 5256) ------------------------------------------------------------------------
+    SORT_KEYS = ("ARRIVAL", "CC", "DATE", "FROM", "SIZE", "SUBJECT", "TO")
+
+    def sent_day(self, m):
+        """The day in m's Date header as written (ordinal), or None."""
+        meta = self.meta_for(m)
+        return (meta.sortf if meta is not None else sort_fields(self.loaded(m).tree.msg))[4]
+
+    def _sort_keys_chunk(self, pairs, pos, spec, out):
+        """Compute the sort key of every criterion for pairs[pos:] for about a slice; return next pos."""
+        end = time.monotonic() + SEARCH_SLICE_SECONDS
+        need_headers = any(c in ("CC", "DATE", "FROM", "SUBJECT", "TO") for c, _ in spec)
+        rules = self.rules
+        try:
+            while pos < len(pairs):
+                seq, m = pairs[pos]
+                pos += 1
+                f = subject = None
+                if need_headers:
+                    meta = self.meta_for(m)
+                    if meta is not None:
+                        f, subject = meta.sortf, meta.cols[4]
+                    else:
+                        msg = self.loaded(m).tree.msg
+                        f = sort_fields(msg)
+                        v = hdr(msg, "Subject")
+                        subject = None if v is None else dec(v)
+                keys = []
+                for c, _ in spec:
+                    if c == "ARRIVAL":
+                        keys.append(m.internaldate.timestamp())
+                    elif c == "SIZE":
+                        keys.append(m.size)
+                    elif c == "DATE":
+                        keys.append(f[3] if f[3] is not None else m.internaldate.timestamp())
+                    elif c == "SUBJECT":
+                        keys.append(rules.sort_key(rules.base_subject(subject or "")))
+                    else:
+                        keys.append(rules.sort_key(f[("FROM", "TO", "CC").index(c)] or ""))
+                out.append(tuple(keys))
+                if time.monotonic() >= end:
+                    break
+        finally:
+            self.flush_cache()
+        return pos
+
+    @staticmethod
+    def _sorted_indexes(keys, spec):
+        order = list(range(len(keys)))
+        for k in range(len(spec) - 1, -1, -1):          # stable passes, last criterion first;
+            order.sort(key=lambda idx, k=k: keys[idx][k], reverse=spec[k][1])   # ties keep sequence order
+        return order
+
+    async def _sort(self, a, uid_mode):
+        self.need_sel()
+        if len(a) < 3 or not isinstance(a[0], list) or not isinstance(a[1], str):
+            raise Err("BAD", "SORT (criteria) charset search-criteria")
+        spec, rev = [], False
+        for c in a[0]:
+            u = str(c).upper()
+            if u == "REVERSE" and not rev:
+                rev = True
+            elif u in self.SORT_KEYS:
+                spec.append((u, rev))
+                rev = False
+            else:
+                raise Err("BAD", f"unsupported sort criterion {c}")
+        if rev or not spec:
+            raise Err("BAD", "SORT needs a criterion after REVERSE")
+        pred = self.parse_search(self.prepare_search_tokens(["CHARSET", a[1]] + list(a[2:])))
+        pairs = await self._matching(pred)
+        keys, pos = [], 0
+        while pos < len(pairs):
+            pos = await self._run(self._sort_keys_chunk, pairs, pos, spec, keys)
+            if pos < len(pairs) and self.reader.at_eof():
+                raise ClientGone()
+        order = await self._run(self._sorted_indexes, keys, spec)
+        nums = [pairs[idx][1].uid if uid_mode else pairs[idx][0] for idx in order]
+        await self.send("* SORT" + "".join(f" {n}" for n in nums) + "\r\n")
+
+    async def cmd_sort(self, a):
+        await self._sort(a, False)
 
     async def cmd_uid(self, a):
         self.need_sel()
@@ -1816,6 +2433,8 @@ class Session:
             await self._fetch(a[1:], True)
         elif sub == "SEARCH":
             await self._search(a[1:], True)
+        elif sub == "SORT":
+            await self._sort(a[1:], True)
         elif sub in ("STORE", "COPY", "EXPUNGE"):
             raise Err("NO", "[READ-ONLY] this archive is read-only")
         else:
@@ -1835,14 +2454,17 @@ GLOBAL_SCHEMA = {
     "server": {"host": "0.0.0.0", "port": "1143", "allow_networks": "",
                "cache_messages": "16", "verify_on_read": "true",
                "login_timeout": "120", "idle_timeout": "1800", "max_connections": "100",
-               "metadata_cache": "false", "state_dir": "state"},
+               "metadata_cache": "false", "state_dir": "state",
+               "search_language": "en", "binary_max_bytes": "67108864"},
     "tls": {"cert": "", "key": "", "port": "", "also_plain": "false"},
     "auth": {"password_file": "imap_archive_server.passwd", "login_fail_limit": "5",
              "login_fail_window": "300", "login_block_seconds": "600", "no_throttle_networks": ""},
     "logging": {"level": "INFO", "file": "", "stats_interval": "0", "slow_command_seconds": "5"},
 }
 ACCOUNT_PREFIX = "account:"
-ACCOUNT_SCHEMA = {"path": None, "uidvalidity": "auto", "hide_folders": ""}
+ACCOUNT_SCHEMA = {"path": None, "uidvalidity": "auto", "hide_folders": "",
+                  **{f"special_use_{role}": "" for role in ("all", "archive", "drafts", "flagged",
+                                                              "junk", "sent", "trash", "important")}}
 
 
 @dataclass
@@ -1851,6 +2473,7 @@ class AccountCfg:
     repo_path: str
     uidvalidity: str = "auto"
     hide_folders: list = field(default_factory=list)
+    special_use: dict = field(default_factory=dict)     # role -> folder name chosen in the .ini
 
 
 @dataclass
@@ -1867,6 +2490,9 @@ class Config:
     max_connections: int = 100  # simultaneous connections; 0 = no limit
     metadata_cache: bool = False    # keep ENVELOPE/BODYSTRUCTURE/headers in state_dir
     state_dir: str = ""         # server-owned folder for derived data (never inside a repository)
+    search_language: str = "en"     # which TextRules compare and sort text
+    text_rules: object = None       # the TextRules object for search_language
+    binary_max_bytes: int = 64 * 2 ** 20    # largest part BINARY[] will decode
     cert: str = ""
     key: str = ""
     tls_port: int = 0           # 0 = not set: [server] port itself carries TLS when a cert is set
@@ -1956,6 +2582,10 @@ def load_config(path):
     cache_raw = get("server", "metadata_cache").lower()
     if cache_raw not in ("true", "false", "yes", "no", "on", "off", "1", "0"):
         raise SystemExit(f"{path}: [server] metadata_cache must be true or false, got {cache_raw!r}")
+    lang = get("server", "search_language").lower()
+    if lang not in TEXT_RULES:
+        raise SystemExit(f"{path}: [server] search_language must be one of: "
+                         f"{', '.join(sorted(TEXT_RULES))}; got {lang!r}")
     verify_raw = get("server", "verify_on_read").lower()
     if verify_raw not in ("true", "false", "yes", "no", "on", "off", "1", "0"):
         raise SystemExit(f"{path}: [server] verify_on_read must be true or false, "
@@ -2009,8 +2639,11 @@ def load_config(path):
         if uidv.lower() != "auto" and not (uidv.isdigit() and 1 <= int(uidv) <= 0xFFFFFFFF):
             raise SystemExit(f"{path}: [{sec}] uidvalidity must be 'auto' or 1..4294967295, "
                              f"got {uidv!r}{hint(uidv)}")
+        roles = {r: get(sec, f"special_use_{r}") for r in ("all", "archive", "drafts", "flagged",
+                                                           "junk", "sent", "trash", "important")}
         accounts[name] = AccountCfg(name, rpath(get(sec, "path")), uidv,
-                                    as_list(get(sec, "hide_folders")))
+                                    as_list(get(sec, "hide_folders")),
+                                    {r: v for r, v in roles.items() if v})
     if not accounts:
         raise SystemExit(f"{path}: no accounts defined; add at least one [account:LOGIN] section")
 
@@ -2026,6 +2659,8 @@ def load_config(path):
         verify_on_read=verify_raw in ("true", "yes", "on", "1"),
         metadata_cache=cache_raw in ("true", "yes", "on", "1"),
         state_dir=rpath(get("server", "state_dir")),
+        search_language=lang, text_rules=TEXT_RULES[lang],
+        binary_max_bytes=as_int("server", "binary_max_bytes", 1, 2 ** 31),
         cert=cert, key=key, tls_port=tls_port, also_plain=also_plain,
         password_file=rpath(get("auth", "password_file")),
         login_fail_limit=as_int("auth", "login_fail_limit", 0, 1000),
@@ -2133,7 +2768,7 @@ def build_accounts(cfg, with_passwords):
     accounts = {}
     for name, ac in cfg.accounts.items():
         try:
-            backend = ArchiveBackend(ac.repo_path, ac.uidvalidity, ac.hide_folders)
+            backend = ArchiveBackend(ac.repo_path, ac.uidvalidity, ac.hide_folders, ac.special_use)
         except SystemExit as e:
             raise SystemExit(f"[account:{name}] {e}")
         accounts[name] = Account(name, backend, users.get(name, ""))
@@ -2272,7 +2907,7 @@ def check_accounts(cfg, startup=False):
     for name, ac in cfg.accounts.items():
         tag = f"account {name}"
         try:
-            backend = ArchiveBackend(ac.repo_path, ac.uidvalidity, ac.hide_folders)
+            backend = ArchiveBackend(ac.repo_path, ac.uidvalidity, ac.hide_folders, ac.special_use)
         except SystemExit as e:
             out.append((FAIL, f"{tag}: {e}"))
             continue
@@ -2298,6 +2933,9 @@ def check_accounts(cfg, startup=False):
         for pat in ac.hide_folders:
             if not any(fnmatch.fnmatchcase(n, pat) for n in names):
                 out.append((WARN, f"{tag}: hide_folders pattern {pat!r} matches no folder (typo?)"))
+        for role, folder in sorted(ac.special_use.items()):
+            if folder not in names:
+                out.append((WARN, f"{tag}: special_use_{role} = {folder!r} matches no folder"))
     return out
 
 

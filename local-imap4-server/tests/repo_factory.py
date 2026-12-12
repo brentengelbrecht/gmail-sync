@@ -95,6 +95,33 @@ def build_repo(path, messages, application="gmail-local-repository", schema_vers
     return ids
 
 
+def add_gmail_extensions(path, threads=None, labels=None):
+    """Give a Gmail-layout repository what X-GM-THRID and X-GM-LABELS need, as the Gmail API importer
+    stores it: messages.gmail_thread_id (16-character hex) and the gmail_labels / gmail_message_labels
+    tables. threads: {message_id: 'hex'}; labels: {message_id: ['INBOX', 'Label_5', ...]} using ids
+    that are either system labels or created here as user labels named 'User <id>'."""
+    db = sqlite3.connect(os.path.join(path, "repository.db"))
+    db.execute("ALTER TABLE messages ADD COLUMN gmail_thread_id TEXT")
+    db.execute("CREATE TABLE gmail_labels(label_id TEXT PRIMARY KEY, name TEXT, label_type TEXT, "
+               "local_folder_id INTEGER, last_seen_at TEXT)")
+    db.execute("CREATE TABLE gmail_message_labels(message_id INTEGER, label_id TEXT, first_seen_at TEXT, "
+               "last_seen_at TEXT)")
+    for mid, t in (threads or {}).items():
+        db.execute("UPDATE messages SET gmail_thread_id=? WHERE message_id=?", (t, mid))
+    known = set()
+    for mid, labs in (labels or {}).items():
+        for lid in labs:
+            if lid not in known:
+                system = lid.isupper()
+                db.execute("INSERT INTO gmail_labels VALUES (?,?,?,NULL,NULL)",
+                           (lid, lid if system else f"User {lid}" if not lid.startswith("Name:") else lid[5:],
+                            "system" if system else "user"))
+                known.add(lid)
+            db.execute("INSERT INTO gmail_message_labels VALUES (?,?,NULL,NULL)", (mid, lid))
+    db.commit()
+    db.close()
+
+
 # The table layout written by the generic IMAP importer (imap_local_repository.py, application
 # 'imap-local-repository', schema_version 1), copied from its create_schema(). Kept verbatim so
 # the tests exercise the server against the real layout, including the columns it ignores.

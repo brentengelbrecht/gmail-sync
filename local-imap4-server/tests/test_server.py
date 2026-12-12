@@ -94,10 +94,16 @@ class ProtocolTests(Base):
 
     def test_greeting_and_capability(self):
         c = self.client(login=None)
-        self.assertTrue(c.greeting.startswith(b"* OK [CAPABILITY IMAP4rev1]"))
+        self.assertTrue(c.greeting.startswith(b"* OK [CAPABILITY IMAP4rev1 "))
         r = c.cmd("CAPABILITY")
         self.assertIn(b"IMAP4rev1", r.blob)
         self.assertTrue(r.ok())
+        caps = r.blob.decode().split()[2:]
+        for token in ("UNSELECT", "LITERAL+", "NAMESPACE", "ID", "CHILDREN", "ESEARCH", "SORT", "WITHIN",
+                      "STATUS=SIZE", "BINARY", "LIST-EXTENDED", "LIST-STATUS"):
+            self.assertIn(token, caps)
+        self.assertNotIn("SPECIAL-USE", caps)               # account-specific: only after login
+        self.assertNotIn("X-GM-EXT-1", caps)
 
     def test_list_status_select(self):
         c = self.client()
@@ -323,12 +329,13 @@ class GenericImapRepositoryTests(Base):
         self.assertIn("0 problem(s)", r.stdout)
 
     def test_folder_with_dot_delimiter_is_listed_as_stored(self):
-        # Characterisation: the server does not read folders.delimiter; names are listed as stored
-        # and always reported with '/' as the hierarchy delimiter. Spec item C2 changes this.
+        # The delimiter the IMAP importer stored for the folders is reported, so the hierarchy is
+        # visible to clients (it used to be listed with '/', which made 'INBOX.Sent' look flat).
         c = self.client(login="dot")
         names = c.cmd('LIST "" "*"').blob.decode()
-        self.assertIn("INBOX.Sent", names)
-        self.assertIn("INBOX.Projects.Travel", names)
+        self.assertIn('(\\HasChildren) "." "INBOX"', names)
+        self.assertIn('(\\HasNoChildren) "." "INBOX.Sent"', names)
+        self.assertIn('(\\Noselect \\HasChildren) "." "INBOX.Projects"', names)
         self.assertTrue(c.cmd("SELECT INBOX.Sent").ok())
 
 
@@ -376,7 +383,7 @@ class InboxCaseTests(Base):
         self.assertNotIn('"INBOX"', full)
         for pat in ("INBOX", "inbox", "Inbox"):
             r = c.cmd(f'LIST "" "{pat}"').blob.decode()
-            self.assertEqual(r.strip(), '* LIST () "/" "Inbox"', pat)
+            self.assertEqual(r.strip(), '* LIST (\\HasNoChildren) "/" "Inbox"', pat)
         self.assertEqual(c.cmd('LIST "" "Inb*"').blob.decode().count("LIST"), 2)   # Inbox, Inboxes
         self.assertEqual(c.cmd('LIST "" "INB*"').blob.decode().strip(), "")        # wildcards unchanged
 
@@ -1485,9 +1492,18 @@ META_SEARCHES = ["ALL", "FROM alice", "FROM example.com", "FROM jurgen", "FROM \
                  "FROM alice BODY zebra", "UNSEEN SUBJECT report", "UID SEARCH FROM alice"]
 
 
+META_MORE = ["SORT (FROM) UTF-8 ALL", "SORT (REVERSE DATE) UTF-8 ALL", "SORT (SUBJECT) UTF-8 ALL", "SORT (TO CC) UTF-8 ALL",
+             "SORT (ARRIVAL SIZE) UTF-8 FROM alice", "UID SORT (SUBJECT DATE) UTF-8 ALL", "SEARCH SENTSINCE 1-Jan-2000",
+             "SEARCH SENTBEFORE 1-Jan-2030", "SEARCH SENTON 17-Jul-2024", "SEARCH NOT SENTSINCE 1-Jan-2000",
+             "SEARCH RETURN (MIN MAX COUNT ALL) FROM alice", "SEARCH SUBJECT STRASSE", "SEARCH BODY zebra"]
+
+
 def run_battery(c):
     out = {}
     c.cmd("EXAMINE INBOX")
+    for cmd in META_MORE:
+        r = c.cmd(cmd)
+        out[cmd] = (r.status, r.blob.replace(b'(TAG "t', b'(TAG "T'))
     for cmd in META_COMMANDS:
         r = c.cmd(cmd)
         out[cmd] = (r.status, r.blob)

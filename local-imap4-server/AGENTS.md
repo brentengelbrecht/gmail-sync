@@ -504,6 +504,18 @@ one-second failed-login delay). Details:
   `--build-cache`; run it on the Pi before deciding the cache default. It is deliberately a single
   self-contained file (its own repository builder, server launcher and client, `--server PATH`), because the
   owner copies single files to the Pi; do not make it import from `tests/`.
+- `tests/test_features.py` (2026-12): `ListHierarchyTests`, `SpecialUseTests`, `ListExtendedTests`,
+  `CapabilityAndSelectTests`, `ExtraFlagsTests`, `TextRulesTests`, `SearchKeyTests`, `EsearchTests`, `SortTests`
+  (including 40 random criterion combinations on 150 random messages checked against an independent comparison-function
+  sort), `BinaryTests`, `GmailExtensionTests`. The cache-equivalence battery in `MetaCacheTests` also runs SORT, SENT*
+  and ESEARCH with the cache off, cold and warm. Mutation-checked: eleven deliberately broken versions of the new code
+  are all caught.
+- **Intended differences, points 5 and 6 release (2026-12)** against the previous version (the 10 differences
+  `compare_servers.py` shows): the greeting and `CAPABILITY` list more tokens; `LIST`/`LSUB` lines gain
+  `\HasChildren`/`\HasNoChildren` (and special-use) attributes and list missing parents as `\Noselect`; for generic IMAP
+  repositories the importer's delimiter is reported instead of `/`; `SELECT`/`EXAMINE` gain `* OK [UNSEEN n]`;
+  `\Answered`/`\Draft` appear in FLAGS for generic IMAP repositories; text matching uses `casefold()` and NFC instead
+  of `lower()`; `STATUS` and `LIST` now come from SQL.
 - **Intended differences, MIME scanner release (2026-11-27)** against the version before it (each was
   checked in `compare_mime.py` output): (1) `BODY[n.HEADER]`, `n.TEXT`, `n.k` for attached `message/rfc822`
   parts follow RFC 3501 numbering (old: the part's own header, the whole attached message, an extra level);
@@ -565,6 +577,62 @@ per-IP connection cap, a command-rate limit and a configurable literal size are 
 and startup checks (H3), the Python 3.11 startup check, the offset-based MIME scanner (Q8) and the
 metadata cache (P1) with `--build-cache`. Notes on each are in section 4.
 
+Then (2026-12): hierarchy-aware LIST with the importer's delimiter and synthesised parents (C2), special-use
+folder roles (C3), LIST-EXTENDED/LIST-STATUS subset (C3), `capabilities()`/NAMESPACE/ID/UNSELECT/LITERAL+/CHILDREN
+(C4), `[UNSEEN n]` and SQL `STATUS` incl. `SIZE` (C5, Q3), `\Answered`/`\Draft` for generic IMAP repositories (C6),
+the search keys `KEYWORD`/`UNKEYWORD`/`SENT*`/`OLDER`/`YOUNGER`/`CHARSET` (Q1), ESEARCH (Q2), SORT (Q4), BINARY
+(Q6), the Gmail extensions (Q7) and `TextRules` (`search_language`). **Not done, by the owner's choice: THREAD
+(Q5)** ("I don't want threaded conversations (yet)"). Also not done: IDLE and live updates (L1-L4), STARTTLS and
+AUTHENTICATE (C1), `ENABLE`, CONDSTORE/QRESYNC (P3), the full-text index (P2), `DISPLAYFROM`/`DISPLAYTO`, `X-GM-RAW`,
+the per-IP connection cap and command-rate limit (H2), H5. Design notes for the 2026-12 work:
+
+### Folder list, capabilities, text handling (2026-12)
+- **`Session.capabilities()`** is the only place the capability list is built (greeting, CAPABILITY, the
+  `[CAPABILITY ...]` code in the reply to LOGIN). Account-specific tokens (`SPECIAL-USE`, `X-GM-EXT-1`) are added
+  once `self.backend` exists. Never advertise a token the code does not fully implement.
+- **LIST** (`_parse_list_args`, `_list`): entries = stored visible folders plus *synthesised parents* (every prefix of
+  a name at the delimiter that is not itself a folder; `\Noselect \HasChildren`; `SELECT`/`STATUS` on them is `NO`
+  because they are not in `folders`). `\HasChildren` means some entry starts with `name + delimiter`. `%` is
+  `[^<delimiter>]*`. Matching is done on the UTF-7 encoded name; `LIST "" "inbox"` finds `Inbox`. The special
+  forms: `LIST "" ""` (root; also for a list of patterns `("")`), selection option `SPECIAL-USE` only, return
+  options `CHILDREN`, `SPECIAL-USE`, `STATUS (...)`; anything else is `BAD`, never ignored. LSUB uses the same code
+  but takes no extended syntax.
+- **Delimiter** (`ArchiveBackend._detect_delimiter`): Gmail `/`; generic IMAP the single value in
+  `folders.delimiter`, else `/` (mixed values log a warning). It is used by LIST, NAMESPACE and parent synthesis.
+- **Special-use** (`SPECIAL_USE_ROLES`, `GMAIL_ROLE_NAMES`, `IMAP_ROLE_NAMES`, `ArchiveBackend.special_roles()`):
+  explicit `special_use_<role>` wins and never falls back; otherwise the first default name that matches exactly,
+  ignoring case (sorted folder order). The Gmail table has both `[Gmail]/...` names and the label ids the Gmail API
+  importer stores (`SENT`, `TRASH`, ...). `has_special_use()` is decided at start-up (it only controls whether the
+  token is advertised); the attributes themselves are computed at every LIST.
+- **`ArchiveBackend.status()`** is plain SQL (no `Msg` objects), so STATUS and LIST-STATUS are cheap; it must stay in
+  agreement with `load()` (same joins; UIDNEXT = highest id + 1; UNSEEN = rows with `is_read` false); a test checks
+  STATUS against SELECT and SEARCH UNSEEN.
+- **`load()`** adds, for generic IMAP repositories (`has_sources`), `\Answered`/`\Draft` from
+  `imap_sources.server_flags` of *this folder's* rows (lower-case in the database; matched with a regex), and for
+  Gmail repositories with the extension tables (`gmail_ext`) `Msg.gm_id`/`gm_thr` (hex text -> int). Labels are
+  loaded on first use per session (`all_labels()`, `Session._labels`, reset on SELECT).
+- **Text rules** (`TextRules`, `TEXT_RULES`, `[server] search_language`): `fold()` is NFC + `casefold()`;
+  `base_subject()` implements RFC 5256 2.1; `sort_key()` is `fold`. Everything that compares text (header/BODY/TEXT
+  search, SORT) goes through `Session.rules`; `Loaded` takes the fold function. Stored data stays unfolded. Add a
+  language by adding a class to `TEXT_RULES`. TEXT searches still compare the raw bytes with `lower()` as before.
+- **Charset handling:** `read_command` decodes the command line and literals with `surrogateescape`, so no bytes are
+  lost. `run()` converts back to the old "replace" behaviour for every command except SEARCH, SORT and UID; those
+  go through `prepare_search_tokens()`, which re-encodes each string to the client's bytes and decodes it with the
+  given `CHARSET` (strict) or as UTF-8 with replacement (no CHARSET). `is_text_charset()` rejects bytes-to-bytes
+  and str-to-str codecs (`hex`, `rot13`, `zlib`, ...), which `codecs.lookup` accepts. Unknown -> `NO [BADCHARSET ...]`.
+- **Search keys:** `SENT*` use the day as written (`parsedate_tz`; `sort_fields()[4]`, cached as `d_day`); missing or
+  unparseable Date never matches. `OLDER/YOUNGER` use `now` taken when the search is parsed. `KEYWORD` matches nothing.
+- **ESEARCH:** `_search` recognises a leading `RETURN (...)`; the reply needs the command tag, so `run()` sets
+  `Session.tag`. **SORT:** `_sort` runs the search (`_matching`), computes every criterion's key in worker-thread slices
+  (`_sort_keys_chunk`) and sorts with one stable pass per criterion, last first (`reverse=` keeps the order of equal
+  keys, so ties stay in sequence order as RFC 5256 requires). Sort inputs come from the metadata cache (`sortf`,
+  `cols[4]`) or are computed from the header block by the same `sort_fields()`.
+- **BINARY** (`binary_item`, `decode_transfer_encoding`): numeric part paths only; composites and attached messages
+  and `BINARY[]` are returned undecoded; unknown CTE `NO [UNKNOWN-CTE]`; `binary_max_bytes` `NO [TOOBIG]`; the data is
+  a `~{n}` literal8. **Gmail extensions:** only when `backend.gmail_ext`; other repositories get `BAD` and no token.
+- **Cache format 2** adds `a_from`, `a_to`, `a_cc`, `d_sent`, `d_day` (first-address mailboxes, sent time, sent day);
+  `_setup()` drops and recreates the table when the stamp differs, so an older cache is emptied on first start.
+
 ### Metadata cache (P1; `[server] metadata_cache`, default off; `[server] state_dir`)
 `MetaCache` (one SQLite file per account, `state_dir/<url-quoted login>.meta.sqlite`, WAL +
 `synchronous=NORMAL`) stores per message: ENVELOPE bytes, BODYSTRUCTURE and BODY bytes, the zlib-compressed
@@ -611,7 +679,10 @@ which is what makes cached and uncached replies identical. Rules to keep:
   refresh interval is configurable in the `.ini`.
 - A future `state_dir` may live on an SD card or an SSD; use
   `tools/inspect_repository.py` to estimate its size for a real archive.
-- Not yet decided: whether the metadata cache should default to on. The cache exists now (default off);
+- **No THREAD (owner, 2026-12):** "I don't want threaded conversations (yet)". Do not add `THREAD` or conversation
+  grouping without being asked. (`X-GM-THRID` is plain data for Gmail repositories, not threading.)
+- The owner has switched the metadata cache on for their server (2026-12) and reports good results. Whether the
+  *shipped* default should become on is still open. The cache exists (default off);
   decide after running `tests/bench.py` on the Pi. Measured so far (development machine): first pass 1.5x slower,
   later passes 10-40x faster, 1.4 KB per message on synthetic mail.
 - **Repository types (owner, 2026-11-25):** archives will not all be Gmail; some will be generic IMAP
